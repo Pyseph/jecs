@@ -275,14 +275,15 @@ TEST("Ensure archetype edges get cleaned", function()
 	local edges = world.archetype_edges
 
 	local e = world:entity()
-	local r = jecs.record(world, e)
 
+	-- SoA entity index: jecs.record() returns a point-in-time snapshot, not a
+	-- live view, so the record is re-fetched after each structural change.
 	world:set(e, A, true)
 	world:add(e, A)
-	local arch_a = r.archetype
+	local arch_a = jecs.record(world, e).archetype
 	world:set(e, B, true)
 	world:add(e, B)
-	local arch_ab = r.archetype
+	local arch_ab = jecs.record(world, e).archetype
 	CHECK(edges[arch_a.id][B] == arch_ab)
 	CHECK(edges[arch_ab.id][B] == arch_a)
 
@@ -2031,13 +2032,15 @@ TEST("world:range()", function()
 
 		-- Verify intermediate IDs are pre-populated (they should exist but not be alive)
 		-- These are in the gaps between created entities
-		local sparse_array = world.entity_index.sparse_array
-		CHECK(sparse_array[500] ~= nil) -- Between 100 and 1000, should be pre-populated
-		CHECK(sparse_array[500].dense == 0) -- But not alive (dense=0)
-		CHECK(sparse_array[2500] ~= nil) -- Between 1000 and 5000, should be pre-populated
-		CHECK(sparse_array[2500].dense == 0)
-		CHECK(sparse_array[7500] ~= nil) -- Between 5000 and 10000, should be pre-populated
-		CHECK(sparse_array[7500].dense == 0)
+		-- SoA entity index: slot state lives in sparse_dense (nil = never
+		-- touched, 0 = pre-populated but not alive) instead of record tables.
+		local sparse_dense = world.entity_index.sparse_dense
+		CHECK(sparse_dense[500] ~= nil) -- Between 100 and 1000, should be pre-populated
+		CHECK(sparse_dense[500] == 0) -- But not alive (dense=0)
+		CHECK(sparse_dense[2500] ~= nil) -- Between 1000 and 5000, should be pre-populated
+		CHECK(sparse_dense[2500] == 0)
+		CHECK(sparse_dense[7500] ~= nil) -- Between 5000 and 10000, should be pre-populated
+		CHECK(sparse_dense[7500] == 0)
 
 		-- Verify max_id was updated correctly
 		CHECK(world.entity_index.max_id == 10000)
@@ -3334,13 +3337,14 @@ TEST("world:targets()", function()
 
 		local entity_index = world.entity_index
 		local function entity_index_check_alive(entity)
-			local r = entity_index.sparse_array[ECS_ID(entity)]
+			-- SoA entity index: dense backpointers live in sparse_dense
+			-- instead of per-entity record tables. Same checks as before.
+			local dense = entity_index.sparse_dense[ECS_ID(entity)]
 
-			if not r or r.dense == 0 then
+			if not dense or dense == 0 then
 				return false
 			end
 
-			local dense = r.dense
 			if dense > entity_index.alive_count then
 				return false
 			end

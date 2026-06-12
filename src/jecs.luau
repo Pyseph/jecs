@@ -141,13 +141,24 @@ export type observer = {
 	query: query,
 }
 
+-- Cached column-relocation plan for one (from -> to) archetype transition:
+-- parallel arrays of the source's data columns and their matching destination
+-- columns (false when the component is dropped by the transition). Column
+-- tables are stable for an archetype's lifetime and archetype ids are never
+-- reused, so a plan stays valid as long as both archetypes exist.
+type moveplan = {
+	srcs: { Column },
+	dsts: { any },
+}
+
 type archetype = {
 	id: number,
 	types: { i53 },
 	type: string,
 	entities: { i53 },
 	columns: { Column },
-	columns_map: { [i53]: Column }
+	columns_map: { [i53]: Column },
+	move_plans: Map<i53, moveplan>?,
 }
 
 type componentrecord = {
@@ -164,16 +175,38 @@ type componentrecord = {
 
 	wildcard_pairs: { [number]: componentrecord },
 }
+-- Snapshot shape returned by the exported record accessors. The entity index
+-- itself stores this data as parallel arrays (SoA, below), so these tables are
+-- built on demand and are NOT live views: mutating one does nothing, and
+-- fields do not update when the entity moves.
 type record = {
 	archetype: archetype,
 	row: number,
 	dense: i24,
+	entity: i53?,
 }
+-- SoA entity index: one slot per low-24-bit id across four parallel arrays
+-- instead of a per-entity record table.
+--   sparse_entity[lo]    canonical (generation-carrying) id occupying the
+--                        slot, maintained alongside dense_array at every
+--                        alive-making site; nil if the slot was pre-populated
+--                        but never made alive. Hot paths validate a handle
+--                        with a single array load + compare.
+--   sparse_dense[lo]     dense_array index backpointer (0 = pre-populated,
+--                        not alive; nil = slot never touched).
+--   sparse_row[lo]       row in the current archetype.
+--   sparse_archetype[lo] current archetype.
+-- Invariant (unchanged from the record.entity scheme): sparse_entity[lo]
+-- ~= nil implies sparse_dense[lo] ~= 0 and
+-- dense_array[sparse_dense[lo]] == sparse_entity[lo].
 type entityindex = {
 	dense_array: Map<number, i53>,
-	sparse_array: Map<i24, record>,
 	alive_count: number,
 	max_id: number,
+	sparse_entity: Map<i24, i53>,
+	sparse_dense: Map<i24, number>,
+	sparse_row: Map<i24, number>,
+	sparse_archetype: Map<i24, archetype>,
 	range_begin: number?,
 	range_end: number?,
 }
@@ -189,6 +222,11 @@ type world = {
 	max_archetype_id: number,
 
 	observable: Map<i53, Map<i53, { Observer }>>,
+
+	-- Low 24 bits of every entity referenced by a component id (as the id
+	-- itself, a pair relation, or a pair target) -> true. Lets world_delete
+	-- skip its component_index probes for ordinary entities.
+	entity_used_as: Map<i24, boolean>,
 
 	range: (self: world, range_begin: number, range_end: number?) -> (),
 	entity: (self: world, id: i53?) -> i53,
@@ -338,6 +376,9 @@ export type World = {
 		) -> Query<A, B, C, D, E, F, G, H>),
 }
 
+--- Snapshot of an entity's slot in the entity index. NOT a live view: the
+--- entity index stores this data in parallel arrays, so accessors build this
+--- table on demand. Re-fetch after structural changes; mutations are ignored.
 export type Record = {
 	archetype: Archetype,
 	row: number,
@@ -358,9 +399,12 @@ export type Archetypes = { [i24]: Archetype }
 
 export type EntityIndex = {
 	dense_array: Map<number, Entity>,
-	sparse_array: Map<i24, Record>,
 	alive_count: number,
 	max_id: number,
+	sparse_entity: Map<i24, Entity>,
+	sparse_dense: Map<i24, number>,
+	sparse_row: Map<i24, number>,
+	sparse_archetype: Map<i24, Archetype>,
 	range_begin: number?,
 	range_end: number?,
 }
@@ -495,61 +539,66 @@ local function ECS_PAIR_SECOND(e: i53): i24
 	return (e - ECS_PAIR_OFFSET) % ECS_ENTITY_MASK
 end
 
+-- Builds the snapshot the exported record accessors return. Internal code
+-- reads the sparse arrays directly and never pays this allocation.
+local function entity_index_snapshot(entity_index: entityindex, lo: i24, dense: number): record
+	return {
+		archetype = entity_index.sparse_archetype[lo],
+		row = entity_index.sparse_row[lo],
+		dense = dense,
+		entity = entity_index.sparse_entity[lo],
+	} :: record
+end
+
 local function entity_index_try_get_any(
 	entity_index: entityindex,
 	entity: i53
 ): record?
-	local r = entity_index.sparse_array[ECS_ID(entity)]
+	local lo = ECS_ID(entity)
+	local dense = entity_index.sparse_dense[lo]
 
-	if not r or r.dense == 0 then
+	if not dense or dense == 0 then
 		return nil
 	end
 
-	return r
+	return entity_index_snapshot(entity_index, lo, dense)
 end
 
 local function entity_index_try_get(entity_index: entityindex, entity: i53): record?
-	local r = entity_index_try_get_any(entity_index, entity)
-	if r then
-		local r_dense = r.dense
-		if r_dense > entity_index.alive_count then
-			return nil
-		end
-		if entity_index.dense_array[r_dense] ~= entity then
-			return nil
-		end
+	local lo = ECS_ID(entity)
+	-- sparse_entity[lo] == entity is equivalent to the old dense ~= 0 and
+	-- dense_array[dense] == entity pair of checks (see the invariant on the
+	-- entityindex type).
+	if entity_index.sparse_entity[lo] ~= entity then
+		return nil
 	end
-	return r
+	local dense = entity_index.sparse_dense[lo]
+	if dense > entity_index.alive_count then
+		return nil
+	end
+	return entity_index_snapshot(entity_index, lo, dense)
 end
 
 local function entity_index_try_get_fast(entity_index: entityindex, entity: i53): record?
-	local r = entity_index_try_get_any(entity_index, entity)
-	if r then
-		local r_dense = r.dense
-		-- if r_dense > entity_index.alive_count then
-		-- 	return nil
-		-- end
-		if entity_index.dense_array[r_dense] ~= entity then
-			return nil
-		end
+	local lo = ECS_ID(entity)
+	if entity_index.sparse_entity[lo] ~= entity then
+		return nil
 	end
-	return r
+	return entity_index_snapshot(entity_index, lo, entity_index.sparse_dense[lo])
 end
 
 local function entity_index_is_alive(entity_index: entityindex, entity: i53): boolean
-	return entity_index_try_get(entity_index, entity) ~= nil
+	local lo = ECS_ID(entity)
+	return entity_index.sparse_entity[lo] == entity
+		and entity_index.sparse_dense[lo] <= entity_index.alive_count
 end
 
 local function entity_index_get_alive(entity_index: entityindex, entity: i53): i53?
-	local r = entity_index_try_get_any(entity_index, entity :: number)
-	if r then
-		local dense = r.dense
-		if dense > entity_index.alive_count then
-			return nil
-		end
-		return entity_index.dense_array[dense]
+	local dense = entity_index.sparse_dense[ECS_ID(entity :: number)]
+	if not dense or dense == 0 or dense > entity_index.alive_count then
+		return nil
 	end
-	return nil
+	return entity_index.dense_array[dense]
 end
 
 local function ecs_get_alive(world: world, entity: i53): i53
@@ -579,16 +628,14 @@ local ECS_INTERNAL_ERROR_INCOMPATIBLE_ENTITY = "Entity is outside range"
 
 local function ENTITY_INDEX_NEW_ID(world: world): i53
 	local entity_index = world.entity_index
-	local ROOT_ARCHETYPE = world.ROOT_ARCHETYPE
 	local dense_array = entity_index.dense_array
 	local alive_count = entity_index.alive_count
-	local sparse_array = entity_index.sparse_array
 	local max_id = entity_index.max_id
 	local next_count = alive_count + 1
 
 	if alive_count < max_id then
 		local id = dense_array[next_count]
-		if id then 
+		if id then
 			entity_index.alive_count = next_count
 			return id
 		end
@@ -596,12 +643,19 @@ local function ENTITY_INDEX_NEW_ID(world: world): i53
 
 	local id = max_id + 1
 	local range_end = entity_index.range_end
-	ecs_assert(range_end == nil or id < range_end, ECS_INTERNAL_ERROR_INCOMPATIBLE_ENTITY)
+	if range_end ~= nil and id >= range_end then
+		error(ECS_INTERNAL_ERROR_INCOMPATIBLE_ENTITY)
+	end
 
 	entity_index.max_id = id
 	entity_index.alive_count = next_count
 	dense_array[next_count] = id
-	sparse_array[id] = { dense = next_count, row = 0, archetype = ROOT_ARCHETYPE }
+	-- Four array stores instead of a per-entity record table: spawning
+	-- allocates nothing beyond amortized array growth.
+	entity_index.sparse_dense[id] = next_count
+	entity_index.sparse_row[id] = 0
+	entity_index.sparse_archetype[id] = world.ROOT_ARCHETYPE
+	entity_index.sparse_entity[id] = id
 
 	return id
 end
@@ -685,15 +739,13 @@ local function archetype_move(
 
 
 		-- Move the entity from the source to the destination archetype.
-		-- Because we have swapped columns we now have to update the records
-		-- corresponding to the entities' rows that were swapped.
+		-- Because we have swapped columns we now have to update the rows
+		-- corresponding to the entities that were swapped.
 
 		local e2 = src_entities[last]
 		src_entities[src_row] = e2
 
-		local sparse_array = entity_index.sparse_array
-		local record2 = sparse_array[ECS_ID(e2)]
-		record2.row = src_row
+		entity_index.sparse_row[ECS_ID(e2)] = src_row
 	else
 		for i, column in src_columns do
 			if column == NULL_ARRAY then
@@ -727,28 +779,31 @@ local function archetype_append(
 end
 
 local function new_entity(
+	entity_index: entityindex,
 	entity: i53,
-	record: record,
 	archetype: archetype
-): record
+): number
 	local row = archetype_append(entity, archetype)
-	record.archetype = archetype
-	record.row = row
-	return record
+	local lo = ECS_ID(entity)
+	entity_index.sparse_archetype[lo] = archetype
+	entity_index.sparse_row[lo] = row
+	return row
 end
 
 local function entity_move(
 	entity_index: entityindex,
 	entity: i53,
-	record: record,
 	to: archetype
 )
-	local sourceRow = record.row
-	local from = record.archetype
+	local lo = ECS_ID(entity)
+	local sparse_archetype = entity_index.sparse_archetype
+	local sparse_row = entity_index.sparse_row
+	local sourceRow = sparse_row[lo]
+	local from = sparse_archetype[lo]
 	local dst_row = archetype_append(entity, to)
 	archetype_move(entity_index, entity, to, dst_row, from, sourceRow)
-	record.archetype = to
-	record.row = dst_row
+	sparse_archetype[lo] = to
+	sparse_row[lo] = dst_row
 end
 
 local function hash(arr: { i53 }): string
@@ -767,18 +822,20 @@ end
 
 local function WORLD_GET(world: world, entity: i53,
 	a: i53, b: i53?, c: i53?, d: i53?, e: i53?): ...any
-	local record = entity_index_try_get(world.entity_index, entity)
-	if not record then
+	local entity_index = world.entity_index
+	local lo = ECS_ID(entity)
+	if entity_index.sparse_entity[lo] ~= entity
+		or entity_index.sparse_dense[lo] > entity_index.alive_count then
 		return nil
 	end
 
-	local archetype = record.archetype
+	local archetype = entity_index.sparse_archetype[lo]
 	if not archetype then
 		return nil
 	end
 
 	local columns_map = archetype.columns_map
-	local row = record.row
+	local row = entity_index.sparse_row[lo]
 
 	local va = fetch(a, columns_map, row)
 
@@ -796,12 +853,14 @@ local function WORLD_GET(world: world, entity: i53,
 end
 
 local function WORLD_HAS(world: world, entity: i53, id: i53): boolean
-	local record = entity_index_try_get(world.entity_index, entity)
-	if not record then
+	local entity_index = world.entity_index
+	local lo = ECS_ID(entity)
+	if entity_index.sparse_entity[lo] ~= entity
+		or entity_index.sparse_dense[lo] > entity_index.alive_count then
 		return false
 	end
 
-	local archetype = record.archetype
+	local archetype = entity_index.sparse_archetype[lo]
 	if not archetype then
 		return false
 	end
@@ -811,12 +870,13 @@ end
 
 local function WORLD_TARGET(world: world, entity: i53, relation: i53, index: number?): i53?
 	local entity_index = world.entity_index
-	local record = entity_index_try_get(entity_index, entity)
-	if not record then
+	local lo = ECS_ID(entity)
+	if entity_index.sparse_entity[lo] ~= entity
+		or entity_index.sparse_dense[lo] > entity_index.alive_count then
 		return nil
 	end
 
-	local archetype = record.archetype
+	local archetype = entity_index.sparse_archetype[lo]
 	if not archetype then
 		return nil
 	end
@@ -937,6 +997,17 @@ local function id_record_create(
 
 	component_index[id] = idr
 
+	-- Mark the entities this id references so world_delete knows it must run
+	-- its component_index probes for them; unmarked entities (the vast
+	-- majority) skip that cleanup entirely. id_record_create is the only
+	-- producer of component_index entries, so a missing mark cannot happen;
+	-- a stale mark only costs the probes, exactly like before.
+	local entity_used_as = world.entity_used_as
+	entity_used_as[relation % ECS_ENTITY_MASK] = true
+	if is_pair then
+		entity_used_as[(target :: number) % ECS_ENTITY_MASK] = true
+	end
+
 	return idr
 end
 
@@ -1053,15 +1124,17 @@ local function world_range(world: world, range_begin: number, range_end: number?
 
 	if range_begin > max_id then
 		local dense_array = entity_index.dense_array
-		local sparse_array = entity_index.sparse_array
+		local sparse_dense = entity_index.sparse_dense
+		local sparse_row = entity_index.sparse_row
+		local sparse_archetype = entity_index.sparse_archetype
+		local ROOT_ARCHETYPE = world.ROOT_ARCHETYPE
 
 		for i = max_id + 1, range_begin do
 			dense_array[i] = i
-			sparse_array[i] = {
-				dense = 0,
-				row = 0,
-				archetype = world.ROOT_ARCHETYPE
-			}
+			-- Pre-populated, not alive: dense = 0 and no sparse_entity mark.
+			sparse_dense[i] = 0
+			sparse_row[i] = 0
+			sparse_archetype[i] = ROOT_ARCHETYPE
 		end
 		entity_index.max_id = range_begin
 		entity_index.alive_count = range_begin
@@ -1179,50 +1252,8 @@ local function archetype_traverse_add(
 	return to
 end
 
-local function archetype_fast_delete_last(columns: { Column }, column_count: number)
-	for i, column in columns do
-		if column ~= NULL_ARRAY then
-			column[column_count] = nil
-		end
-	end
-end
-
-local function archetype_fast_delete(columns: { Column }, column_count: number, row: number)
-	for i, column in columns do
-		if column ~= NULL_ARRAY then
-			column[row] = column[column_count]
-			column[column_count] = nil
-		end
-	end
-end
-
-local function archetype_delete(world: world, archetype: archetype, row: number)
-	local entity_index = world.entity_index
-	local columns = archetype.columns
-	local entities = archetype.entities
-	local column_count = #entities
-	local last = #entities
-	local move = entities[last]
-	-- We assume first that the entity is the last in the archetype
-
-	if row ~= last then
-		local record_to_move = entity_index_try_get_any(entity_index, move)
-		if record_to_move then
-			record_to_move.row = row
-		end
-
-		entities[row] = move
-	end
-
-	entities[last] = nil :: any
-
-	if row == last then
-		archetype_fast_delete_last(columns, column_count)
-	else
-		archetype_fast_delete(columns, column_count, row)
-	end
-end
-
+-- NOTE: the old archetype_delete/archetype_fast_delete helpers were inlined
+-- into world_delete and world_clear (their only callers) and removed.
 
 local function archetype_destroy(world: world, archetype: archetype)
 	if archetype == world.ROOT_ARCHETYPE then
@@ -1242,6 +1273,12 @@ local function archetype_destroy(world: world, archetype: archetype)
 	for id, node in edges do
 		archetype_edges[node.id][id] = nil
 		edges[id] = nil
+		-- Drop neighbors' cached move plans into this archetype; this
+		-- archetype's own plans die with it.
+		local node_plans = node.move_plans
+		if node_plans then
+			node_plans[archetype.id] = nil
+		end
 	end
 
 	local archetype_id = archetype.id
@@ -1299,6 +1336,14 @@ local function query_archetypes(query: query, override: boolean?)
 			return compatible_archetypes
 		end
 
+		-- idr.size is an upper bound on how many archetypes can match, so
+		-- presizing avoids every growth reallocation of the result array
+		-- (~14 of them for a 16k-archetype wildcard record). Iteration order
+		-- over idr.records is unchanged.
+		compatible_archetypes = table.create(idr.size) :: { archetype }
+		query.compatible_archetypes = compatible_archetypes
+		local compatible_count = 0
+
 		local without = query.filter_without
 
 		for archetype_id in idr.records do
@@ -1327,7 +1372,8 @@ local function query_archetypes(query: query, override: boolean?)
 				continue
 			end
 
-			table.insert(compatible_archetypes, archetype)
+			compatible_count += 1
+			compatible_archetypes[compatible_count] = archetype
 		end
 	end
 	return compatible_archetypes
@@ -2446,14 +2492,18 @@ local function query_cached(query: QueryInner)
 	end
 
 	local eindex = world.entity_index :: entityindex
+	-- The sparse arrays are stable table identities for the world's lifetime,
+	-- so they can be captured directly.
+	local eindex_sparse_entity = eindex.sparse_entity
+	local eindex_sparse_archetype = eindex.sparse_archetype
 
-	local function cached_query_has(_, entity): boolean
-		local r = entity_index_try_get_fast(eindex, entity)
-		if not r then
+	local function cached_query_has(_, entity: i53): boolean
+		local lo = entity % ECS_ENTITY_MASK
+		if eindex_sparse_entity[lo] ~= entity then
 			return false
 		end
 
-		local entityarchetype = r.archetype
+		local entityarchetype = eindex_sparse_archetype[lo]
 		if not entityarchetype then
 			return false
 		end
@@ -2491,11 +2541,13 @@ end
 
 local function query_has(query: QueryInner, entity: i53)
 	local world = (query::any).world :: world
-	local r = entity_index_try_get(world.entity_index, entity)
-	if not r then
+	local entity_index = world.entity_index
+	local lo = entity % ECS_ENTITY_MASK
+	if entity_index.sparse_entity[lo] ~= entity
+		or entity_index.sparse_dense[lo] > entity_index.alive_count then
 		return false
 	end
-	local archetype = r.archetype
+	local archetype = entity_index.sparse_archetype[lo]
 	if not archetype then
 		return false
 	end
@@ -2540,64 +2592,30 @@ local function world_query(world: World, ...)
 
 	return q
 end
-local function world_each(world: world, id: i53): () -> i53
-	local idr = world.component_index[id]
-	if not idr then
-		return NOOP :: () -> i53
-	end
-
-	local records = idr.records
-	local archetypes = world.archetypes
-	local archetype_id = next(records, nil) :: number
-	local archetype = archetypes[archetype_id]
-	if not archetype then
-		return NOOP :: () -> i53
-	end
-
-	local entities = archetype.entities
-	local row = #entities
-
-	return function()
-		local entity = entities[row]
-		while not entity do
-			archetype_id = next(records, archetype_id) :: number
-			if not archetype_id then
-				return nil :: any
-			end
-			archetype = archetypes[archetype_id]
-			entities = archetype.entities
-			row = #entities
-			entity = entities[row]
-		end
-		row -= 1
-		return entity
-	end
-end
-
-local function world_children(world: world, parent: i53)
-	return world_each(world, ECS_PAIR(EcsChildOf, parent))
-end
 
 local function ecs_bulk_insert(world: world, entity: i53, ids: { i53 }, values: { any })
 	local entity_index = world.entity_index
-	local r = entity_index_try_get(entity_index, entity)
-	if not r then
+	local lo = ECS_ID(entity)
+	local sparse_archetype = entity_index.sparse_archetype
+	local sparse_row = entity_index.sparse_row
+	if entity_index.sparse_entity[lo] ~= entity
+		or entity_index.sparse_dense[lo] > entity_index.alive_count then
 		return
 	end
-	local from = r.archetype
+	local from = sparse_archetype[lo]
 	local component_index = world.component_index
 	if from == world.ROOT_ARCHETYPE then
 		local dst_types = table.clone(ids)
 		table.sort(dst_types)
 
 		local to = archetype_ensure(world, dst_types)
-		new_entity(entity, r, to)
+		new_entity(entity_index, entity, to)
 		local ROOT_ARCHETYPE = world.ROOT_ARCHETYPE
 
 		for i, id in ids do
 			local value = values[i]
 			if value then
-				r.archetype.columns_map[id][r.row] = value
+				sparse_archetype[lo].columns_map[id][sparse_row[lo]] = value
 			end
 		end
 
@@ -2632,13 +2650,13 @@ local function ecs_bulk_insert(world: world, entity: i53, ids: { i53 }, values: 
 	local to = archetype_ensure(world, dst_types)
 
 	if from ~= to then
-		entity_move(entity_index, entity, r, to)
+		entity_move(entity_index, entity, to)
 
 		for i, id in ids do
 			local value = values[i] :: any
 
 			if value ~= nil then
-				r.archetype.columns_map[id][r.row] = value
+				sparse_archetype[lo].columns_map[id][sparse_row[lo]] = value
 			end
 		end
 
@@ -2668,7 +2686,7 @@ local function ecs_bulk_insert(world: world, entity: i53, ids: { i53 }, values: 
 			end
 
 			if value ~= nil then
-				r.archetype.columns_map[id][r.row] = value
+				sparse_archetype[lo].columns_map[id][sparse_row[lo]] = value
 			end
 		end
 	end
@@ -2678,17 +2696,19 @@ local ON_REMOVE_STRUCTURAL_WARN = "jecs: on_remove must not perform structural c
 
 local function ecs_bulk_remove(world: world, entity: i53, ids: { i53 })
 	local entity_index = world.entity_index
-	local r = entity_index_try_get(entity_index, entity)
-	if not r then
+	local lo = ECS_ID(entity)
+	local sparse_archetype = entity_index.sparse_archetype
+	if entity_index.sparse_entity[lo] ~= entity
+		or entity_index.sparse_dense[lo] > entity_index.alive_count then
 		return
 	end
-	local from = r.archetype
+	local from = sparse_archetype[lo]
 	local component_index = world.component_index
 
 	local remove: { [i53]: boolean } = {}
 
 	local columns_map = from.columns_map
-	
+
 	local dst_types = table.clone(from.types) :: { i53 }
 
 	for i, id in ids do
@@ -2702,7 +2722,7 @@ local function ecs_bulk_remove(world: world, entity: i53, ids: { i53 })
 		local on_remove = idr.on_remove
 		if on_remove then
 			on_remove(entity, id)
-			if from ~= r.archetype then 
+			if from ~= sparse_archetype[lo] then
 				error(ON_REMOVE_STRUCTURAL_WARN)
 			end
 		end
@@ -2713,19 +2733,30 @@ local function ecs_bulk_remove(world: world, entity: i53, ids: { i53 })
 	local to = archetype_ensure(world, dst_types)
 
 	if from ~= to then
-		entity_move(entity_index, entity, r, to)
+		entity_move(entity_index, entity, to)
 	end
 end
 
 local function world_new(DEBUG: boolean?)
 	local eindex_dense_array = {} :: { i53 }
-	local eindex_sparse_array = {} :: { record }
+	-- SoA entity index (see the entityindex type): four parallel arrays
+	-- replace the per-entity record tables.
+	local eindex_sparse_entity = {} :: { i53 }
+	local eindex_sparse_dense = {} :: { number }
+	local eindex_sparse_row = {} :: { number }
+	local eindex_sparse_archetype = {} :: { archetype }
 
+	-- The hot per-call fields (dense_array, alive_count, max_id) keep their
+	-- constructor positions; the sparse arrays are appended after them so the
+	-- pre-existing fields keep their internal hash slots.
 	local entity_index: entityindex = {
 		dense_array = eindex_dense_array,
-		sparse_array = eindex_sparse_array,
 		alive_count = 0,
 		max_id = 0,
+		sparse_entity = eindex_sparse_entity,
+		sparse_dense = eindex_sparse_dense,
+		sparse_row = eindex_sparse_row,
+		sparse_archetype = eindex_sparse_archetype,
 	}
 
 	-- NOTE(marcus): with the way the component index is accessed, we want to
@@ -2750,6 +2781,8 @@ local function world_new(DEBUG: boolean?)
 	-- `world:component` will not pollute the global registration of components.
 	local max_component_id = ecs_max_component_id
 
+	local entity_used_as = {} :: Map<i24, boolean>
+
 	local world = {
 		archetype_edges = archetype_edges,
 
@@ -2764,113 +2797,141 @@ local function world_new(DEBUG: boolean?)
 
 		observable = observable,
 		signals = signals,
+		entity_used_as = entity_used_as,
 	} :: world
 
 	local ROOT_ARCHETYPE = archetype_create(world, {}, "")
 	world.ROOT_ARCHETYPE = ROOT_ARCHETYPE
 
-	local function entity_index_try_get_any(entity: i53): record?
-		local r = eindex_sparse_array[ECS_ENTITY_T_LO(entity)]
-		return r
-	end
-
-	local function inner_archetype_move(
-		entity: i53,
-		to: archetype,
-		dst_row: i24,
-		from: archetype,
-		src_row: i24
-	)
-		local src_columns = from.columns
-		local dst_entities = to.entities
-		local src_entities = from.entities
-
-		local last = #src_entities
-		local id_types = from.types
-		local columns_map = to.columns_map
-
-		if src_row ~= last then
-			for i, column in src_columns do
-				if column == NULL_ARRAY then
-					continue
-				end
-				local dst_column = columns_map[id_types[i]]
-
-				if dst_column then
-					dst_column[dst_row] = column[src_row]
-				end
-
-				column[src_row] = column[last]
-				column[last] = nil
-			end
-
-			local e2 = src_entities[last]
-			src_entities[src_row] = e2
-
-			local record2 = eindex_sparse_array[ECS_ENTITY_T_LO(e2)]
-			record2.row = src_row
-		else
-			for i, column in src_columns do
-				if column == NULL_ARRAY then
-					continue
-				end
-				-- Retrieves the new column index from the source archetype's record from each component
-				-- We have to do this because the columns are tightly packed and indexes may not correspond to each other.
-				local dst_column = columns_map[id_types[i]]
-
-				-- Sometimes target column may not exist, e.g. when you remove a component.
-				if dst_column then
-					dst_column[dst_row] = column[src_row]
-				end
-
-				column[last] = nil
-			end
-		end
-		src_entities[last] = nil :: any
-		dst_entities[dst_row] = entity
-	end
-
+	-- Fused append + column move + record update. This is the per-entity hot
+	-- path for every archetype transition (set/add/remove), so the previous
+	-- new_entity/archetype_append/inner_archetype_move call chain is inlined
+	-- into a single function, and the duplicated dst_entities store is gone.
+	--
+	-- Column relocation runs off a cached per-transition move plan (see the
+	-- moveplan type): the first move along a (from -> to) transition resolves
+	-- each source column's destination via columns_map once, every later move
+	-- replays the plan with plain array reads. Plans for transitions into a
+	-- destroyed archetype are dropped in archetype_destroy via its edges;
+	-- entries created by non-edge moves (delete cascades) die with the source
+	-- archetype, which those paths destroy immediately after.
 	local function inner_entity_move(
 		entity: i53,
-		record: record,
+		entity_lo: number,
 		to: archetype
 	)
-		local sourceRow = record.row
-		local from = record.archetype
-		local dst_row = archetype_append(entity, to)
-		inner_archetype_move(entity, to, dst_row, from, sourceRow)
-		record.archetype = to
-		record.row = dst_row
-	end
+		local src_row = eindex_sparse_row[entity_lo]
+		local from = eindex_sparse_archetype[entity_lo]
+		local src_entities = from.entities
+		local dst_entities = to.entities
+		local dst_row = #dst_entities + 1
+		local last = #src_entities
+		local src_columns = from.columns
 
-	-- local function entity_index_try_get(entity: number): Record?
-	-- 	local r = entity_index_try_get_any(entity)
-	-- 	if r then
-	-- 		local r_dense = r.dense
-	-- 		if r_dense > entity_index.alive_count then
-	-- 			return nil
-	-- 		end
-	-- 		if eindex_dense_array[r_dense] ~= entity then
-	-- 			return nil
-	-- 		end
-	-- 	end
-	-- 	return r
-	-- end
+		if #src_columns < 3 then
+			-- Small source archetype: the plan-cache fetch costs more than
+			-- the one or two columns_map lookups it would save.
+			local id_types = from.types
+			local columns_map = to.columns_map
 
-	local function entity_index_try_get_unsafe(entity: i53): record?
-		local eindex_sparse_array = eindex_sparse_array
-		local eindex_dense_array = eindex_dense_array
-		local r = eindex_sparse_array[ECS_ENTITY_T_LO(entity)]
-		if r then
-			local r_dense = r.dense
-			-- if r_dense > entity_index.alive_count then
-			-- 	return nil
-			-- end
-			if eindex_dense_array[r_dense] ~= entity then
-				return nil
+			if src_row ~= last then
+				for i, column in src_columns do
+					if column == NULL_ARRAY then
+						continue
+					end
+					local dst_column = columns_map[id_types[i]]
+
+					if dst_column then
+						dst_column[dst_row] = column[src_row]
+					end
+
+					column[src_row] = column[last]
+					column[last] = nil
+				end
+
+				local e2 = src_entities[last]
+				src_entities[src_row] = e2
+
+				eindex_sparse_row[e2 % ECS_ENTITY_MASK] = src_row
+			else
+				for i, column in src_columns do
+					if column == NULL_ARRAY then
+						continue
+					end
+					-- Destination may not exist, e.g. when removing.
+					local dst_column = columns_map[id_types[i]]
+
+					if dst_column then
+						dst_column[dst_row] = column[src_row]
+					end
+
+					column[last] = nil
+				end
+			end
+		else
+			local existing_plans = from.move_plans
+			local plans: Map<i53, moveplan>
+			if existing_plans then
+				plans = existing_plans
+			else
+				plans = {}
+				from.move_plans = plans
+			end
+			local plan = plans[to.id]
+			local plan_srcs: { Column }
+			local plan_dsts: { any }
+			if plan then
+				plan_srcs = plan.srcs
+				plan_dsts = plan.dsts
+			else
+				plan_srcs = {}
+				plan_dsts = {}
+				local id_types = from.types
+				local columns_map = to.columns_map
+				local n = 0
+				for i, column in src_columns do
+					if column == NULL_ARRAY then
+						continue
+					end
+					n += 1
+					plan_srcs[n] = column
+					-- Destination may not exist, e.g. when removing.
+					plan_dsts[n] = columns_map[id_types[i]] or false
+				end
+				plans[to.id] = { srcs = plan_srcs, dsts = plan_dsts }
+			end
+
+			if src_row ~= last then
+				for k, column in plan_srcs do
+					local dst_column = plan_dsts[k]
+					if dst_column then
+						dst_column[dst_row] = column[src_row]
+					end
+
+					column[src_row] = column[last]
+					column[last] = nil
+				end
+
+				local e2 = src_entities[last]
+				src_entities[src_row] = e2
+
+				eindex_sparse_row[e2 % ECS_ENTITY_MASK] = src_row
+			else
+				for k, column in plan_srcs do
+					local dst_column = plan_dsts[k]
+					if dst_column then
+						dst_column[dst_row] = column[src_row]
+					end
+
+					column[last] = nil
+				end
 			end
 		end
-		return r
+
+		src_entities[last] = nil :: any
+		dst_entities[dst_row] = entity
+		eindex_sparse_archetype[entity_lo] = to
+		eindex_sparse_row[entity_lo] = dst_row
 	end
 
 	local function exclusive_traverse_add(
@@ -2890,29 +2951,29 @@ local function world_new(DEBUG: boolean?)
 	end
 
 	local function world_set(world: world, entity: i53, id: i53, data): ()
-		local record = entity_index_try_get_unsafe(entity)
-		if not record then
+		local entity_lo = entity % ECS_ENTITY_MASK
+		if eindex_sparse_entity[entity_lo] ~= entity then
 			return
 		end
 
-		local src = record.archetype
+		local src = eindex_sparse_archetype[entity_lo]
 		local column = src.columns_map[id]
 		if column then
-			local idr = component_index[id]
-			column[record.row] = data
+			column[eindex_sparse_row[entity_lo]] = data
 
 			-- If the archetypes are the same it can avoid moving the entity
 			-- and just set the data directly.
-			local on_change = idr.on_change
+			local on_change = component_index[id].on_change
 			if on_change then
 				on_change(entity, id, data, src)
 			end
 		else
 			local to: archetype
 			local idr: componentrecord
-			if ECS_IS_PAIR(id) then
-				local first = ECS_PAIR_FIRST(id)
-				local wc = ECS_PAIR(first, EcsWildcard)
+			if id > ECS_PAIR_OFFSET then
+				-- Inlined ECS_PAIR(ECS_PAIR_FIRST(id), EcsWildcard): strip the
+				-- low 24 object bits from the pair id and substitute Wildcard.
+				local wc = id - ((id - ECS_PAIR_OFFSET) % ECS_ENTITY_MASK) + EcsWildcard
 				idr = component_index[wc]
 
 				local edge = archetype_edges[src.id]
@@ -2925,7 +2986,7 @@ local function world_new(DEBUG: boolean?)
 							local id_types = src.types
 							if on_remove then
 								on_remove(entity, id_types[cr])
-								if src ~= record.archetype then
+								if src ~= eindex_sparse_archetype[entity_lo] then
 									error(ON_REMOVE_STRUCTURAL_WARN)
 								end
 							end
@@ -2950,7 +3011,7 @@ local function world_new(DEBUG: boolean?)
 							if cr then
 								local id_types = src.types
 								on_remove(entity, id_types[cr])
-								if src ~= record.archetype then
+								if src ~= eindex_sparse_archetype[entity_lo] then
 									error(ON_REMOVE_STRUCTURAL_WARN)
 								end
 							end
@@ -2970,17 +3031,20 @@ local function world_new(DEBUG: boolean?)
 				idr = component_index[id]
 			end
 
-			local ROOT_ARCHETYPE = ROOT_ARCHETYPE
-			local src_is_root_archetype = src == ROOT_ARCHETYPE
-			if not src_is_root_archetype then
+			if src ~= ROOT_ARCHETYPE then
 				-- If there was a previous archetype, then the entity needs to move the archetype
-				inner_entity_move(entity, record, to)
+				inner_entity_move(entity, entity_lo, to)
 			else
-				new_entity(entity, record, to)
+				-- Inlined new_entity/archetype_append: fresh entities come from
+				-- the root archetype, which never has columns to move.
+				local dst_entities = to.entities
+				local dst_row = #dst_entities + 1
+				dst_entities[dst_row] = entity
+				eindex_sparse_archetype[entity_lo] = to
+				eindex_sparse_row[entity_lo] = dst_row
 			end
 
-			column = to.columns_map[id]
-			column[record.row] = data
+			to.columns_map[id][eindex_sparse_row[entity_lo]] = data
 
 			local on_add = idr.on_add
 			if on_add then
@@ -2994,21 +3058,22 @@ local function world_new(DEBUG: boolean?)
 		entity: i53,
 		id: i53
 	): ()
-		local record = entity_index_try_get_unsafe(entity :: number)
-		if not record then
+		local entity_lo = entity % ECS_ENTITY_MASK
+		if eindex_sparse_entity[entity_lo] ~= entity then
 			return
 		end
 
-		local src = record.archetype
+		local src = eindex_sparse_archetype[entity_lo]
 		if src.columns_map[id] then
 			return
 		end
 		local to: archetype
 		local idr: componentrecord
 
-		if ECS_IS_PAIR(id) then
-			local first = ECS_PAIR_FIRST(id)
-			local wc = ECS_PAIR(first, EcsWildcard)
+		if id > ECS_PAIR_OFFSET then
+			-- Inlined ECS_PAIR(ECS_PAIR_FIRST(id), EcsWildcard): strip the
+			-- low 24 object bits from the pair id and substitute Wildcard.
+			local wc = id - ((id - ECS_PAIR_OFFSET) % ECS_ENTITY_MASK) + EcsWildcard
 			idr = component_index[wc]
 
 			local edge = archetype_edges[src.id]
@@ -3021,7 +3086,7 @@ local function world_new(DEBUG: boolean?)
 						local id_types = src.types
 						if on_remove then
 							on_remove(entity, id_types[cr])
-							if src ~= record.archetype then 
+							if src ~= eindex_sparse_archetype[entity_lo] then
 								error(ON_REMOVE_STRUCTURAL_WARN)
 							end
 						end
@@ -3046,7 +3111,7 @@ local function world_new(DEBUG: boolean?)
 						if cr then
 							local id_types = src.types
 							on_remove(entity, id_types[cr])
-							local arche = record.archetype
+							local arche = eindex_sparse_archetype[entity_lo]
 							if src ~= arche then
 								id_types = arche.types
 								cr = idr.records[arche.id]
@@ -3069,14 +3134,17 @@ local function world_new(DEBUG: boolean?)
 			idr = component_index[id]
 		end
 
-		local ROOT_ARCHETYPE = ROOT_ARCHETYPE
-		local src_is_root_archetype = src == ROOT_ARCHETYPE
-		if not src_is_root_archetype then
-			inner_entity_move(entity, record, to)
-		else
-			if #to.types > 0 then
-				new_entity(entity, record, to)
-			end
+		if src ~= ROOT_ARCHETYPE then
+			inner_entity_move(entity, entity_lo, to)
+		elseif to ~= ROOT_ARCHETYPE then
+			-- Inlined new_entity/archetype_append; `to ~= ROOT_ARCHETYPE` is
+			-- equivalent to the old `#to.types > 0` check (the root archetype
+			-- is the only one with an empty type) without the length op.
+			local dst_entities = to.entities
+			local dst_row = #dst_entities + 1
+			dst_entities[dst_row] = entity
+			eindex_sparse_archetype[entity_lo] = to
+			eindex_sparse_row[entity_lo] = dst_row
 		end
 
 		local on_add = idr.on_add
@@ -3088,29 +3156,40 @@ local function world_new(DEBUG: boolean?)
 
 	local function world_get(world: world, entity: i53,
 		a: i53, b: i53?, c: i53?, d: i53?, e: i53?): ...any
-		local record = entity_index_try_get_unsafe(entity)
-		if not record then
+		-- Single array load + compare validates the handle; the archetype and
+		-- row loads are independent array reads rather than a dependent
+		-- record-table fetch + field chain.
+		local entity_lo = entity % ECS_ENTITY_MASK
+		if eindex_sparse_entity[entity_lo] ~= entity then
 			return nil
 		end
 
-		local archetype = record.archetype
+		local columns_map = eindex_sparse_archetype[entity_lo].columns_map
+		local row = eindex_sparse_row[entity_lo]
 
-		local columns_map = archetype.columns_map
-		local row = record.row
-
-		local va = fetch(a, columns_map, row)
-
+		-- fetch() inlined per component; branch on the column table, never on
+		-- the value (stored values may legitimately be `false`).
+		local ca = columns_map[a]
+		local va = if ca then ca[row] else nil
 		if not b then
 			return va
-		elseif not c then
-			return va, fetch(b, columns_map, row)
-		elseif not d then
-			return va, fetch(b, columns_map, row), fetch(c, columns_map, row)
-		elseif not e then
-			return va, fetch(b, columns_map, row), fetch(c, columns_map, row), fetch(d, columns_map, row)
-		else
-			error("args exceeded")
 		end
+		local cb = columns_map[b]
+		local vb = if cb then cb[row] else nil
+		if not c then
+			return va, vb
+		end
+		local cc = columns_map[c]
+		local vc = if cc then cc[row] else nil
+		if not d then
+			return va, vb, vc
+		end
+		local cd = columns_map[d]
+		local vd = if cd then cd[row] else nil
+		if not e then
+			return va, vb, vc, vd
+		end
+		error("args exceeded")
 	end
 
 	type Listener<T> =
@@ -3252,81 +3331,93 @@ local function world_new(DEBUG: boolean?)
 	local function world_has(world: World, entity: i53,
 		a: i53, b: i53?, c: i53?, d: i53?, e: i53?): boolean
 
-		local record = entity_index_try_get_unsafe(entity)
-		if not record then
+		local entity_lo = entity % ECS_ENTITY_MASK
+		if eindex_sparse_entity[entity_lo] ~= entity then
 			return false
 		end
 
-		local archetype = record.archetype
+		local archetype = eindex_sparse_archetype[entity_lo]
 		if not archetype then
 			return false
 		end
 
 		local columns_map = archetype.columns_map
 
+		-- Fast path: the overwhelmingly common single-id check.
+		if b == nil then
+			return columns_map[a] ~= nil
+		end
+
 		return columns_map[a] ~= nil and
-			(b == nil or columns_map[b] ~= nil) and
+			columns_map[b] ~= nil and
 			(c == nil or columns_map[c] ~= nil) and
 			(d == nil or columns_map[d] ~= nil) and
 			(e == nil or error("args exceeded"))
 	end
 
 	local function world_target(world: world, entity: i53, relation: i53, index: number?): i53?
-		local record = entity_index_try_get_unsafe(entity)
-		if not record then
+		local entity_lo = entity % ECS_ENTITY_MASK
+		if eindex_sparse_entity[entity_lo] ~= entity then
 			return nil
 		end
 
-		local archetype = record.archetype
+		local archetype = eindex_sparse_archetype[entity_lo]
 		if not archetype then
 			return nil
 		end
 
-		local r = ECS_PAIR(relation, EcsWildcard)
-		local idr = world.component_index[r]
+		-- Inlined ECS_PAIR(relation, EcsWildcard).
+		local r = EcsWildcard + (relation % ECS_ENTITY_MASK) * ECS_ENTITY_MASK + ECS_PAIR_OFFSET
+		local idr = component_index[r]
 
 		if not idr then
 			return nil
 		end
 
+		-- records[aid] exists iff counts[aid] >= 1 (they are created and
+		-- removed strictly together), so the common index-0 lookup needs only
+		-- the records probe; counts is consulted for explicit indexes only.
 		local archetype_id = archetype.id
-		local count = idr.counts[archetype_id]
-		if not count then
+		local tr_start = idr.records[archetype_id]
+		if not tr_start then
 			return nil
 		end
 
 		local nth = index or 0
-
-		if nth >= count then
+		if nth ~= 0 and nth >= idr.counts[archetype_id] then
 			return nil
 		end
 
-		nth = archetype.types[nth + idr.records[archetype_id]]
+		nth = archetype.types[nth + tr_start]
 
 		if not nth then
 			return nil
 		end
 
-		return entity_index_get_alive(world.entity_index,
-		    ECS_PAIR_SECOND(nth))
+		-- Inlined entity_index_get_alive(entity_index, ECS_PAIR_SECOND(nth)).
+		local dense = eindex_sparse_dense[(nth - ECS_PAIR_OFFSET) % ECS_ENTITY_MASK]
+		if not dense or dense == 0 or dense > entity_index.alive_count then
+			return nil
+		end
+		return eindex_dense_array[dense]
 	end
 
 	local NOOP = NOOP :: () -> i53
 
 	local function world_targets(world: world, entity: i53, relation: i53): () -> i53?
-		local record = entity_index_try_get_unsafe(entity)
-		if not record then
+		local entity_lo = entity % ECS_ENTITY_MASK
+		if eindex_sparse_entity[entity_lo] ~= entity then
 			return NOOP
 		end
 
-		local archetype = record.archetype
+		local archetype = eindex_sparse_archetype[entity_lo]
 		if not archetype then
 			return NOOP
 		end
 
-		local r = ECS_PAIR(relation, EcsWildcard)
-		local ct_idx = world.component_index
-		local idr = ct_idx[r]
+		-- Inlined ECS_PAIR(relation, EcsWildcard).
+		local r = EcsWildcard + (relation % ECS_ENTITY_MASK) * ECS_ENTITY_MASK + ECS_PAIR_OFFSET
+		local idr = component_index[r]
 
 		if not idr then
 			return NOOP
@@ -3342,40 +3433,118 @@ local function world_new(DEBUG: boolean?)
 		local end_count = nth + count
 
 		local archetype_types = archetype.types
-		local sparse_array = entity_index.sparse_array
-		local dense_array = entity_index.dense_array
 
 		return function(): i53?
 			if nth == end_count then
 				return nil
 			end
-			local target = dense_array[sparse_array[ECS_PAIR_SECOND(archetype_types[nth])].dense]
+			-- Inlined ECS_PAIR_SECOND(archetype_types[nth]).
+			local target = eindex_dense_array[
+				eindex_sparse_dense[(archetype_types[nth] - ECS_PAIR_OFFSET) % ECS_ENTITY_MASK]]
 			nth += 1
 			return target
 		end
 	end
 
+	-- The ChildOf wildcard pair id is a constant for the world's lifetime.
+	local childof_wildcard: i53 = ECS_PAIR(EcsChildOf, EcsWildcard)
+
+	-- Specialized world_target(world, entity, EcsChildOf, 0): the relation is
+	-- known, index is always 0, and parent lookups are a per-frame staple.
 	local function world_parent(world: world, entity: i53): i53?
-		return world_target(world, entity, EcsChildOf, 0)
+		local entity_lo = entity % ECS_ENTITY_MASK
+		if eindex_sparse_entity[entity_lo] ~= entity then
+			return nil
+		end
+
+		local archetype = eindex_sparse_archetype[entity_lo]
+		if not archetype then
+			return nil
+		end
+
+		local idr = component_index[childof_wildcard]
+		if not idr then
+			return nil
+		end
+
+		-- records[aid] exists iff counts[aid] >= 1, and parent always wants
+		-- index 0, so the counts probe is skipped entirely.
+		local tr_start = idr.records[archetype.id]
+		if not tr_start then
+			return nil
+		end
+
+		local nth = archetype.types[tr_start]
+		if not nth then
+			return nil
+		end
+
+		-- Inlined entity_index_get_alive(entity_index, ECS_PAIR_SECOND(nth)).
+		local dense = eindex_sparse_dense[(nth - ECS_PAIR_OFFSET) % ECS_ENTITY_MASK]
+		if not dense or dense == 0 or dense > entity_index.alive_count then
+			return nil
+		end
+		return eindex_dense_array[dense]
+	end
+
+	-- World-local: component_index/archetypes as upvalues instead of world
+	-- field reads per call. The iterator body is unchanged.
+	local function world_each(world: world, id: i53): () -> i53
+		local idr = component_index[id]
+		if not idr then
+			return NOOP :: () -> i53
+		end
+
+		local records = idr.records
+		local archetype_id = next(records, nil) :: number
+		local archetype = archetypes[archetype_id]
+		if not archetype then
+			return NOOP :: () -> i53
+		end
+
+		local entities = archetype.entities
+		local row = #entities
+
+		return function()
+			local entity = entities[row]
+			while not entity do
+				archetype_id = next(records, archetype_id) :: number
+				if not archetype_id then
+					return nil :: any
+				end
+				archetype = archetypes[archetype_id]
+				entities = archetype.entities
+				row = #entities
+				entity = entities[row]
+			end
+			row -= 1
+			return entity
+		end
+	end
+
+	-- The ChildOf pair base is constant: pair(ChildOf, parent) is just
+	-- parent's low bits plus this offset.
+	local childof_pair_base: i53 = EcsChildOf * ECS_ENTITY_MASK + ECS_PAIR_OFFSET
+
+	local function world_children(world: world, parent: i53)
+		return world_each(world, parent % ECS_ENTITY_MASK + childof_pair_base)
 	end
 
 	local function world_entity(world: world, entity: i53?): i53
-		local sparse_array = eindex_sparse_array
 		local dense_array = eindex_dense_array
-		
-		if entity then
-			local index = ECS_ID(entity)
-			local alive_count = entity_index.alive_count
-			local r = sparse_array[index]
-			if r then
-				local dense = r.dense
 
+		if entity then
+			local index = entity % ECS_ENTITY_MASK
+			local alive_count = entity_index.alive_count
+			local dense = eindex_sparse_dense[index]
+			if dense then
 				-- If dense == 0, this is a pre-populated entry from world:range()
 				-- Just add the entity to the end of the dense array
 				if dense == 0 then
 					alive_count += 1
 					entity_index.alive_count = alive_count
-					r.dense = alive_count
+					eindex_sparse_dense[index] = alive_count
+					eindex_sparse_entity[index] = entity
 					dense_array[alive_count] = entity
 					return entity
 				end
@@ -3385,7 +3554,8 @@ local function world_new(DEBUG: boolean?)
 				if existing_entity and existing_entity ~= entity then
 					alive_count += 1
 					entity_index.alive_count = alive_count
-					r.dense = alive_count
+					eindex_sparse_dense[index] = alive_count
+					eindex_sparse_entity[index] = entity
 					dense_array[alive_count] = entity
 					return entity
 				end
@@ -3396,7 +3566,9 @@ local function world_new(DEBUG: boolean?)
 
 				if index > max_id then
 					for i = max_id + 1, index - 1 do
-						sparse_array[i] = { dense = 0, row = 0, archetype = ROOT_ARCHETYPE }
+						eindex_sparse_dense[i] = 0
+						eindex_sparse_row[i] = 0
+						eindex_sparse_archetype[i] = ROOT_ARCHETYPE
 					end
 					entity_index.max_id = index
 				end
@@ -3405,8 +3577,10 @@ local function world_new(DEBUG: boolean?)
 				entity_index.alive_count = alive_count
 				dense_array[alive_count] = entity
 
-				r = { dense = alive_count, row = 0, archetype = ROOT_ARCHETYPE }
-				sparse_array[index] = r
+				eindex_sparse_dense[index] = alive_count
+				eindex_sparse_row[index] = 0
+				eindex_sparse_archetype[index] = ROOT_ARCHETYPE
+				eindex_sparse_entity[index] = entity
 
 				return entity
 			end
@@ -3417,49 +3591,64 @@ local function world_new(DEBUG: boolean?)
 		local next_count = alive_count + 1
 		if alive_count < max_id then
 			entity = dense_array[next_count]
-			if entity then 
+			if entity then
 				entity_index.alive_count = next_count
 				return entity
 			end
 		end
 		local id = max_id + 1
 		local range_end = entity_index.range_end
-		ecs_assert(range_end == nil or id < range_end, ECS_INTERNAL_ERROR_INCOMPATIBLE_ENTITY)
+		if range_end ~= nil and id >= range_end then
+			error(ECS_INTERNAL_ERROR_INCOMPATIBLE_ENTITY)
+		end
 		entity_index.max_id = id
 		entity_index.alive_count = next_count
 		dense_array[next_count] = id
-		sparse_array[id] = { dense = next_count, row = 0, archetype = ROOT_ARCHETYPE }
+		-- Four array stores instead of a record-table allocation: the spawn
+		-- path no longer allocates at all (beyond amortized array growth).
+		eindex_sparse_dense[id] = next_count
+		eindex_sparse_row[id] = 0
+		eindex_sparse_archetype[id] = ROOT_ARCHETYPE
+		eindex_sparse_entity[id] = id
 		return id
 	end
 
 	local function world_remove(world: world, entity: i53, id: i53)
-		local record = entity_index_try_get_unsafe(entity)
-		if not record then
+		local entity_lo = entity % ECS_ENTITY_MASK
+		if eindex_sparse_entity[entity_lo] ~= entity then
 			return
 		end
-		local from = record.archetype
+		local from = eindex_sparse_archetype[entity_lo]
 
 		if from.columns_map[id] then
-			local idr = world.component_index[id]
-			local on_remove = idr.on_remove
+			local on_remove = component_index[id].on_remove
 
 			if on_remove then
 				on_remove(entity, id)
+				-- The hook may have moved the entity; refresh the source.
+				from = eindex_sparse_archetype[entity_lo]
 			end
 
-			local to = archetype_traverse_remove(world, id, record.archetype)
+			-- Inlined archetype_traverse_remove using the captured upvalues.
+			local edge = archetype_edges[from.id]
+			local to = edge[id]
+			if to == nil then
+				to = find_archetype_without(world, from, id)
+				edge[id] = to
+				archetype_edges[to.id][id] = from
+			end
 
-			inner_entity_move(entity, record, to)
+			inner_entity_move(entity, entity_lo, to)
 		end
 	end
 
 	local function world_delete(world: world, entity: i53)
-		local record = entity_index_try_get_unsafe(entity)
-		if not record then
+		local entity_lo = entity % ECS_ENTITY_MASK
+		if eindex_sparse_entity[entity_lo] ~= entity then
 			return
 		end
 
-		local archetype = record.archetype
+		local archetype = eindex_sparse_archetype[entity_lo]
 		if archetype then
 			-- NOTE(marcus): It is important to remove the data and invoke
 			-- the hooks before the archetype and certain component records are
@@ -3471,17 +3660,65 @@ local function world_new(DEBUG: boolean?)
 					on_remove(entity, id, true)
 				end
 			end
-			archetype_delete(world, record.archetype, record.row)
+
+			-- Inlined archetype_delete (incl. the fast-delete loops and the
+			-- swapped row update); hooks may have moved the entity, so
+			-- re-read the archetype and row like the original call did.
+			archetype = eindex_sparse_archetype[entity_lo]
+			local row = eindex_sparse_row[entity_lo]
+			local columns = archetype.columns
+			local entities = archetype.entities
+			local last = #entities
+			local move = entities[last]
+
+			if row ~= last then
+				local move_lo = move % ECS_ENTITY_MASK
+				local move_dense = eindex_sparse_dense[move_lo]
+				if move_dense and move_dense ~= 0 then
+					eindex_sparse_row[move_lo] = row
+				end
+
+				entities[row] = move
+			end
+
+			entities[last] = nil :: any
+
+			if row == last then
+				for _, column in columns do
+					if column ~= NULL_ARRAY then
+						column[last] = nil
+					end
+				end
+			else
+				for _, column in columns do
+					if column ~= NULL_ARRAY then
+						column[row] = column[last]
+						column[last] = nil
+					end
+				end
+			end
 		end
 
-		local component_index = world.component_index
-		local archetypes = world.archetypes
-		local tgt = ECS_PAIR(EcsWildcard, entity)
-		local rel = ECS_PAIR(entity, EcsWildcard)
+		-- component_index/archetypes resolve to the world_new upvalues (the
+		-- same tables world.component_index/world.archetypes point at), and
+		-- the two wildcard probe ids are inlined ECS_PAIR calls.
+		--
+		-- Ordinary entities are never referenced by any component id (as the
+		-- id itself, a relation, or a pair target), so all three probes below
+		-- would miss. entity_used_as — maintained by id_record_create, the
+		-- only producer of component_index entries — tells us when the probes
+		-- can be skipped outright; the cleanup blocks then no-op on nil.
+		local used = entity_used_as[entity_lo]
 
-		local idr_t = component_index[tgt]
-		local idr = component_index[entity]
-		local idr_r = component_index[rel]
+		local idr_t, idr, idr_r
+		if used then
+			local tgt = entity_lo + EcsWildcard * ECS_ENTITY_MASK + ECS_PAIR_OFFSET
+			local rel = EcsWildcard + entity_lo * ECS_ENTITY_MASK + ECS_PAIR_OFFSET
+
+			idr_t = component_index[tgt]
+			idr = component_index[entity]
+			idr_r = component_index[rel]
+		end
 
 		--[[
 			It is important to note that `world_delete` uses a depth-first
@@ -3529,12 +3766,12 @@ local function world_new(DEBUG: boolean?)
 						for i = n, 1, -1 do
 							local e = entities[i]
 							on_remove(e, entity)
-							local r = eindex_sparse_array[ECS_ID(e :: number)]
-							local from = r.archetype
+							local e_lo = ECS_ID(e :: number)
+							local from = eindex_sparse_archetype[e_lo]
 							if from ~= idr_archetype then
 								to = archetype_traverse_remove(world, entity, from)
 							end
-							inner_entity_move(e, r, to)
+							inner_entity_move(e, e_lo, to)
 						end
 						archetype_destroy(world, idr_archetype)
 					end
@@ -3546,7 +3783,7 @@ local function world_new(DEBUG: boolean?)
 						local n = #entities
 						for i = n, 1, -1 do
 							local e = entities[i]
-							entity_move(entity_index, e, eindex_sparse_array[ECS_ID(e :: number)], to)
+							entity_move(entity_index, e, to)
 						end
 						archetype_destroy(world, idr_archetype)
 					end
@@ -3600,12 +3837,11 @@ local function world_new(DEBUG: boolean?)
 					local on_remove = id_record.on_remove
 					for row = #entities, 1, -1 do
 						local child = entities[row]
-						local r = entity_index_try_get_unsafe(child)::record
 						local dst = to
 						if on_remove then
 							on_remove(child, id :: i53)
 						end
-						inner_entity_move(child, r, dst)
+						inner_entity_move(child, child % ECS_ENTITY_MASK, dst)
 					end
 					archetype_destroy(world, idr_t_archetype)
 				else
@@ -3613,19 +3849,18 @@ local function world_new(DEBUG: boolean?)
 					for id in to_remove do
 						table.remove(dst_types, table.find(dst_types, id))
 					end
-					
+
 					local dst = archetype_ensure(world, dst_types)
-					
+
 					for row = #entities, 1, -1 do
 						local child = entities[row]
-						local r = entity_index_try_get_unsafe(child) :: record
 						for id, component_record in to_remove do
 							local on_remove = component_record.on_remove
 							if on_remove then
 								on_remove(child, id)
 							end
 						end
-						inner_entity_move(child, r, dst)
+						inner_entity_move(child, child % ECS_ENTITY_MASK, dst)
 					end
 					archetype_destroy(world, idr_t_archetype)
 				end
@@ -3682,36 +3917,51 @@ local function world_new(DEBUG: boolean?)
 
 					for i = #entities, 1, -1 do
 						local e = entities[i]
-						local r = entity_index_try_get_unsafe(e) :: record
-						inner_entity_move(e, r, node)
+						inner_entity_move(e, e % ECS_ENTITY_MASK, node)
 					end
 					archetype_destroy(world, idr_r_archetype)
 				end
 			end
 		end
 
-		local dense = record.dense
+		if used then
+			-- The cleanup above removed every component_index entry that
+			-- referenced this entity, so the next generation starts unmarked.
+			entity_used_as[entity_lo] = nil
+		end
+
+		local dense = eindex_sparse_dense[entity_lo]
 		local i_swap = entity_index.alive_count
 		entity_index.alive_count = i_swap - 1
 
 		local e_swap = eindex_dense_array[i_swap]
-		local r_swap = entity_index_try_get_any(e_swap) :: record
-		r_swap.dense = dense
-		record.archetype = ROOT_ARCHETYPE
-		record.row = 0
-		record.dense = i_swap
+		-- Write order mirrors the record version. (When the deleted entity is
+		-- the last alive one, e_swap is the entity itself and dense == i_swap,
+		-- so the two dense writes coincide either way.)
+		eindex_sparse_dense[e_swap % ECS_ENTITY_MASK] = dense
+		eindex_sparse_archetype[entity_lo] = ROOT_ARCHETYPE
+		eindex_sparse_row[entity_lo] = 0
+		eindex_sparse_dense[entity_lo] = i_swap
 
 		eindex_dense_array[dense] = e_swap
-		eindex_dense_array[i_swap] = ECS_GENERATION_INC(entity)
+		-- Inlined ECS_GENERATION_INC(entity): bump the generation, wrapping
+		-- to 0 at ECS_GENERATION_MASK. (The unified formula is exactly
+		-- equivalent to the original's two branches for every input.)
+		local next_gen = entity // ECS_ENTITY_MASK + 1
+		local bumped = if next_gen >= ECS_GENERATION_MASK
+			then entity_lo
+			else entity_lo + next_gen * ECS_ENTITY_MASK
+		eindex_dense_array[i_swap] = bumped
+		eindex_sparse_entity[entity_lo] = bumped
 	end
 
 	local function world_clear(world: world, entity: i53)
-		local record = entity_index_try_get_unsafe(entity)
-		if not record then
+		local entity_lo = entity % ECS_ENTITY_MASK
+		if eindex_sparse_entity[entity_lo] ~= entity then
 			return
 		end
 
-		local archetype = record.archetype
+		local archetype = eindex_sparse_archetype[entity_lo]
 		for _, id in archetype.types do
 			local idr = component_index[id]
 			local on_remove = idr.on_remove
@@ -3719,21 +3969,63 @@ local function world_new(DEBUG: boolean?)
 				on_remove(entity, id)
 			end
 		end
-		archetype_delete(world, record.archetype, record.row)
-		record.archetype = world.ROOT_ARCHETYPE
-		record.row = 0
+
+		-- Inlined archetype_delete (mirrors world_delete); hooks may have
+		-- moved the entity, so re-read the archetype and row like the
+		-- original call did.
+		archetype = eindex_sparse_archetype[entity_lo]
+		local row = eindex_sparse_row[entity_lo]
+		local columns = archetype.columns
+		local entities = archetype.entities
+		local last = #entities
+		local move = entities[last]
+
+		if row ~= last then
+			local move_lo = move % ECS_ENTITY_MASK
+			local move_dense = eindex_sparse_dense[move_lo]
+			if move_dense and move_dense ~= 0 then
+				eindex_sparse_row[move_lo] = row
+			end
+
+			entities[row] = move
+		end
+
+		entities[last] = nil :: any
+
+		if row == last then
+			for _, column in columns do
+				if column ~= NULL_ARRAY then
+					column[last] = nil
+				end
+			end
+		else
+			for _, column in columns do
+				if column ~= NULL_ARRAY then
+					column[row] = column[last]
+					column[last] = nil
+				end
+			end
+		end
+
+		eindex_sparse_archetype[entity_lo] = ROOT_ARCHETYPE
+		eindex_sparse_row[entity_lo] = 0
 	end
 
 	local function world_exists(world: world, entity: i53): boolean
-		local r = entity_index_try_get_any(entity)
-		if not r or r.dense == 0 then 
-			return false
-		end
-		return true
+		local dense = eindex_sparse_dense[entity % ECS_ENTITY_MASK]
+		return dense ~= nil and dense ~= 0
 	end
 
 	local function world_contains(world: world, entity: i53): boolean
-		return entity_index_is_alive(entity_index, entity)
+		-- Inlined entity_index_is_alive -> entity_index_try_get: alive means
+		-- the slot currently belongs to this exact generation AND sits within
+		-- the alive range (a sparse_entity match implies dense ~= 0, since
+		-- only alive-making paths assign it).
+		local entity_lo = entity % ECS_ENTITY_MASK
+		if eindex_sparse_entity[entity_lo] ~= entity then
+			return false
+		end
+		return eindex_sparse_dense[entity_lo] <= entity_index.alive_count
 	end
 
 	local function world_cleanup(world: world)
@@ -3811,8 +4103,9 @@ local function world_new(DEBUG: boolean?)
 
 		local function DEBUG_IS_INVALID_ENTITY(entity: i53)
 			local entity_id = ECS_ID(entity)
-			local r = eindex_sparse_array[entity_id]
-			local canonical_entity = eindex_dense_array[r.dense]
+			-- sparse_entity mirrors dense_array[sparse_dense[lo]] (see the
+			-- entityindex invariant), so the canonical id is one read away.
+			local canonical_entity = eindex_sparse_entity[entity_id]
 
 			if canonical_entity ~= entity then
 				error([[
@@ -3949,18 +4242,18 @@ local function ecs_entity_record(world: world, entity: i53)
 end
 
 local function entity_index_ensure(entity_index: entityindex, e: i53)
-	local eindex_sparse_array = entity_index.sparse_array
+	local eindex_sparse_dense = entity_index.sparse_dense
+	local eindex_sparse_entity = entity_index.sparse_entity
 	local eindex_dense_array = entity_index.dense_array
 	local index = ECS_ID(e)
 	local alive_count = entity_index.alive_count
-	local r = eindex_sparse_array[index]
-	if r then
-		local dense = r.dense
-
+	local dense = eindex_sparse_dense[index]
+	if dense then
 		if dense == 0 then
 			alive_count += 1
 			entity_index.alive_count = alive_count
-			r.dense = alive_count
+			eindex_sparse_dense[index] = alive_count
+			eindex_sparse_entity[index] = e
 			eindex_dense_array[alive_count] = e
 			return e
 		end
@@ -3970,7 +4263,8 @@ local function entity_index_ensure(entity_index: entityindex, e: i53)
 		if existing_entity and existing_entity ~= e then
 			alive_count += 1
 			entity_index.alive_count = alive_count
-			r.dense = alive_count
+			eindex_sparse_dense[index] = alive_count
+			eindex_sparse_entity[index] = e
 			eindex_dense_array[alive_count] = e
 			return e
 		end
@@ -3980,14 +4274,16 @@ local function entity_index_ensure(entity_index: entityindex, e: i53)
 		local max_id = entity_index.max_id
 
 		if index > max_id then
+			local eindex_sparse_row = entity_index.sparse_row
+			local eindex_sparse_archetype = entity_index.sparse_archetype
 			for i = max_id + 1, index - 1 do
-				if not eindex_sparse_array[i] then
-					-- NOTE(marcus): We have to do this check to see if
-					-- they exist first because world:range() may have
-					-- pre-populated some slots already.
-				end
-
-				eindex_sparse_array[i] = { dense = 0 } :: record
+				-- Mirrors the record version, which overwrote any slot in the
+				-- gap (including world:range() pre-populated ones) with a bare
+				-- { dense = 0 } record: dense 0, everything else cleared.
+				eindex_sparse_dense[i] = 0
+				eindex_sparse_row[i] = nil :: any
+				eindex_sparse_archetype[i] = nil :: any
+				eindex_sparse_entity[i] = nil :: any
 			end
 			entity_index.max_id = index
 		end
@@ -3996,8 +4292,8 @@ local function entity_index_ensure(entity_index: entityindex, e: i53)
 		entity_index.alive_count = alive_count
 		eindex_dense_array[alive_count] = e
 
-		r = { dense = alive_count } :: record
-		eindex_sparse_array[index] = r
+		eindex_sparse_dense[index] = alive_count
+		eindex_sparse_entity[index] = e
 
 		return e
 	end
@@ -4013,10 +4309,14 @@ local function new_low_id(world: world)
 
 	local e = 0
 	if world.max_component_id < HI_COMPONENT_ID then
+		local sparse_dense = entity_index.sparse_dense
 		while true do
 			world.max_component_id += 1
 			e = world.max_component_id
-			if not (entity_index_try_get_any(entity_index, e) ~= nil and e <= HI_COMPONENT_ID) then
+			-- Same occupancy test entity_index_try_get_any performs, without
+			-- building a snapshot per probe.
+			local d = sparse_dense[e]
+			if not (d ~= nil and d ~= 0 and e <= HI_COMPONENT_ID) then
 				break
 			end
 		end
@@ -4116,7 +4416,10 @@ return {
 	--- For bulk removing components from an entity
 	bulk_remove = ecs_bulk_remove :: (World, Entity, { Component }) -> (),
 
-	entity_move = entity_move :: (EntityIndex, Entity, Record, Archetype) -> (),
+	-- BREAKING (SoA entity index): the Record parameter is gone — rows and
+	-- archetypes now live in the index's parallel arrays, not per-entity
+	-- record tables.
+	entity_move = entity_move :: (EntityIndex, Entity, Archetype) -> (),
 
 	entity_index_try_get = entity_index_try_get :: (EntityIndex, Entity) -> Record?,
 	entity_index_try_get_fast = entity_index_try_get_fast :: (EntityIndex, Entity) -> Record?,
