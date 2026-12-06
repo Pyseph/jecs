@@ -1062,7 +1062,8 @@ local function pool_erase(pool: pool, e: i53)
 		return
 	end
 	local map = pool.map
-	local idx = buffer.readu32(map, key * 4)
+	local key_off = key * 4
+	local idx = buffer.readu32(map, key_off)
 	if idx == 0 then
 		return
 	end
@@ -1076,7 +1077,7 @@ local function pool_erase(pool: pool, e: i53)
 		values[idx] = values[n]
 	end
 	values[n] = nil
-	buffer.writeu32(map, key * 4, 0)
+	buffer.writeu32(map, key_off, 0)
 	pool.size = n - 1
 end
 
@@ -1341,9 +1342,10 @@ end
 local function dont_fragment_entity_sweep(world: world, entity: i53, deleted: boolean?)
 	local component_index = world.component_index
 	local key = ECS_ENTITY_T_LO(entity)
+	local key_off = key * 4
 	for id, idr in world.df_records do
 		local sparse = idr.sparse :: pool
-		local idx = if key > sparse.map_max then 0 else buffer.readu32(sparse.map, key * 4)
+		local idx = if key > sparse.map_max then 0 else buffer.readu32(sparse.map, key_off)
 		if idx == 0 then
 			continue
 		end
@@ -1352,7 +1354,7 @@ local function dont_fragment_entity_sweep(world: world, entity: i53, deleted: bo
 			if sparse.exclusive then
 				local idr_p = component_index[v]
 				local psparse = idr_p.sparse :: pool
-				local pidx = if key > psparse.map_max then 0 else buffer.readu32(psparse.map, key * 4)
+				local pidx = if key > psparse.map_max then 0 else buffer.readu32(psparse.map, key_off)
 				if pidx ~= 0 then
 					local on_remove = idr_p.on_remove
 					if on_remove then
@@ -1368,7 +1370,7 @@ local function dont_fragment_entity_sweep(world: world, entity: i53, deleted: bo
 					local pair_id = v[i]
 					local idr_p = component_index[pair_id]
 					local psparse = idr_p.sparse :: pool
-					local pidx = if key > psparse.map_max then 0 else buffer.readu32(psparse.map, key * 4)
+					local pidx = if key > psparse.map_max then 0 else buffer.readu32(psparse.map, key_off)
 					if pidx ~= 0 then
 						local on_remove = idr_p.on_remove
 						if on_remove then
@@ -2474,8 +2476,9 @@ local function query_iter_df_plan(query: query): () -> (i53, ...any)
 				ok = true
 			elseif kind == OP_UNION_NOT then
 				ok = true
+				local key_off = key * 4
 				for _, p in op.pools :: { pool } do
-					if key <= p.map_max and buffer.readu32(p.map, key * 4) ~= 0 then
+					if key <= p.map_max and buffer.readu32(p.map, key_off) ~= 0 then
 						ok = false
 						break
 					end
@@ -2493,8 +2496,9 @@ local function query_iter_df_plan(query: query): () -> (i53, ...any)
 					ok = true
 				else
 					ok = false
+					local key_off = key * 4
 					for _, p in op.pools :: { pool } do
-						local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key * 4)
+						local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key_off)
 						if idx ~= 0 then
 							if op.k ~= 0 then
 								output[op.k] = p.values[idx]
@@ -2507,9 +2511,10 @@ local function query_iter_df_plan(query: query): () -> (i53, ...any)
 			else -- OP_UNION_DEDUPE
 				ok = true
 				local pools = op.pools :: { pool }
+				local key_off = key * 4
 				for j = 1, src3 - 1 do
 					local p = pools[j]
-					if key <= p.map_max and buffer.readu32(p.map, key * 4) ~= 0 then
+					if key <= p.map_max and buffer.readu32(p.map, key_off) ~= 0 then
 						ok = false
 						break
 					end
@@ -2783,11 +2788,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 							local j = i - 1
 							local e = buffer.readf64(src_entities, j * 8)
 							local key = ECS_ENTITY_T_LO(e)
-							local idx2 = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+							local key_off = key * 4
+							local idx2 = if key > max2 then 0 else buffer.readu32(map2, key_off)
 							if idx2 == 0 then
 								continue
 							end
-							local idx3 = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+							local idx3 = if key > max3 then 0 else buffer.readu32(map3, key_off)
 							if idx3 == 0 then
 								continue
 							end
@@ -2819,11 +2825,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 						local j = i - 1
 						local e = buffer.readf64(src_entities, j * 8)
 						local key = ECS_ENTITY_T_LO(e)
-						local idx2 = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+						local key_off = key * 4
+						local idx2 = if key > max2 then 0 else buffer.readu32(map2, key_off)
 						if idx2 == 0 then
 							continue
 						end
-						local idx3 = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+						local idx3 = if key > max3 then 0 else buffer.readu32(map3, key_off)
 						if idx3 == 0 then
 							continue
 						end
@@ -2864,15 +2871,16 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 							local j = i - 1
 							local e = buffer.readf64(src_entities, j * 8)
 							local key = ECS_ENTITY_T_LO(e)
-							local idx2 = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+							local key_off = key * 4
+							local idx2 = if key > max2 then 0 else buffer.readu32(map2, key_off)
 							if idx2 == 0 then
 								continue
 							end
-							local idx3 = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+							local idx3 = if key > max3 then 0 else buffer.readu32(map3, key_off)
 							if idx3 == 0 then
 								continue
 							end
-							local idx4 = if key > max4 then 0 else buffer.readu32(map4, key * 4)
+							local idx4 = if key > max4 then 0 else buffer.readu32(map4, key_off)
 							if idx4 == 0 then
 								continue
 							end
@@ -2908,15 +2916,16 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 						local j = i - 1
 						local e = buffer.readf64(src_entities, j * 8)
 						local key = ECS_ENTITY_T_LO(e)
-						local idx2 = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+						local key_off = key * 4
+						local idx2 = if key > max2 then 0 else buffer.readu32(map2, key_off)
 						if idx2 == 0 then
 							continue
 						end
-						local idx3 = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+						local idx3 = if key > max3 then 0 else buffer.readu32(map3, key_off)
 						if idx3 == 0 then
 							continue
 						end
-						local idx4 = if key > max4 then 0 else buffer.readu32(map4, key * 4)
+						local idx4 = if key > max4 then 0 else buffer.readu32(map4, key_off)
 						if idx4 == 0 then
 							continue
 						end
@@ -3008,59 +3017,60 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					local i0 = i - 1
 					local e = buffer.readf64(src_entities, i0 * 8)
 					local key = ECS_ENTITY_T_LO(e)
+					local key_off = key * 4
 
 					local v1, v2, v3, v4, v5, v6, v7, v8
 					if kind1 == 1 then
-						local idx = if key > max1 then 0 else buffer.readu32(map1, key * 4)
+						local idx = if key > max1 then 0 else buffer.readu32(map1, key_off)
 						if idx == 0 then
 							continue
 						end
 						v1 = values1[idx]
 					end
 					if kind2 == 1 then
-						local idx = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+						local idx = if key > max2 then 0 else buffer.readu32(map2, key_off)
 						if idx == 0 then
 							continue
 						end
 						v2 = values2[idx]
 					end
 					if kind3 == 1 then
-						local idx = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+						local idx = if key > max3 then 0 else buffer.readu32(map3, key_off)
 						if idx == 0 then
 							continue
 						end
 						v3 = values3[idx]
 					end
 					if kind4 == 1 then
-						local idx = if key > max4 then 0 else buffer.readu32(map4, key * 4)
+						local idx = if key > max4 then 0 else buffer.readu32(map4, key_off)
 						if idx == 0 then
 							continue
 						end
 						v4 = values4[idx]
 					end
 					if kind5 == 1 then
-						local idx = if key > max5 then 0 else buffer.readu32(map5, key * 4)
+						local idx = if key > max5 then 0 else buffer.readu32(map5, key_off)
 						if idx == 0 then
 							continue
 						end
 						v5 = values5[idx]
 					end
 					if kind6 == 1 then
-						local idx = if key > max6 then 0 else buffer.readu32(map6, key * 4)
+						local idx = if key > max6 then 0 else buffer.readu32(map6, key_off)
 						if idx == 0 then
 							continue
 						end
 						v6 = values6[idx]
 					end
 					if kind7 == 1 then
-						local idx = if key > max7 then 0 else buffer.readu32(map7, key * 4)
+						local idx = if key > max7 then 0 else buffer.readu32(map7, key_off)
 						if idx == 0 then
 							continue
 						end
 						v7 = values7[idx]
 					end
 					if kind8 == 1 then
-						local idx = if key > max8 then 0 else buffer.readu32(map8, key * 4)
+						local idx = if key > max8 then 0 else buffer.readu32(map8, key_off)
 						if idx == 0 then
 							continue
 						end
@@ -3069,7 +3079,7 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					local ok = true
 					for j = 1, n_sp_probe do
 						local p = sp_pools[j]
-						local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key * 4)
+						local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key_off)
 						if idx == 0 then
 							ok = false
 							break
@@ -3081,12 +3091,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					end
 
 					if sc_map then
-						if key > sc_max or buffer.readu32(sc_map, key * 4) == 0 then
+						if key > sc_max or buffer.readu32(sc_map, key_off) == 0 then
 							continue
 						end
 					elseif check_pools then
 						for _, p in check_pools :: { pool } do
-							if key > p.map_max or buffer.readu32(p.map, key * 4) == 0 then
+							if key > p.map_max or buffer.readu32(p.map, key_off) == 0 then
 								ok = false
 								break
 							end
@@ -3097,12 +3107,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					end
 
 					if swo_map then
-						if key <= swo_max and buffer.readu32(swo_map, key * 4) ~= 0 then
+						if key <= swo_max and buffer.readu32(swo_map, key_off) ~= 0 then
 							continue
 						end
 					elseif without_pools then
 						for _, p in without_pools :: { pool } do
-							if key <= p.map_max and buffer.readu32(p.map, key * 4) ~= 0 then
+							if key <= p.map_max and buffer.readu32(p.map, key_off) ~= 0 then
 								ok = false
 								break
 							end
@@ -3240,11 +3250,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 				local i0 = i - 1
 				local e = buffer.readf64(src_entities, i0 * 8)
 				local key = ECS_ENTITY_T_LO(e)
+				local key_off = key * 4
 
 				local ok = true
 				for j = 1, n_other_ks do
 					local p = other_pools[j]
-					local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key * 4)
+					local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key_off)
 					if idx == 0 then
 						ok = false
 						break
@@ -3255,12 +3266,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					continue
 				end
 				if sc_map then
-					if key > sc_max or buffer.readu32(sc_map, key * 4) == 0 then
+					if key > sc_max or buffer.readu32(sc_map, key_off) == 0 then
 						continue
 					end
 				elseif check_pools then
 					for _, p in check_pools :: { pool } do
-						if key > p.map_max or buffer.readu32(p.map, key * 4) == 0 then
+						if key > p.map_max or buffer.readu32(p.map, key_off) == 0 then
 							ok = false
 							break
 						end
@@ -3270,12 +3281,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					end
 				end
 				if swo_map then
-					if key <= swo_max and buffer.readu32(swo_map, key * 4) ~= 0 then
+					if key <= swo_max and buffer.readu32(swo_map, key_off) ~= 0 then
 						continue
 					end
 				elseif without_pools then
 					for _, p in without_pools :: { pool } do
-						if key <= p.map_max and buffer.readu32(p.map, key * 4) ~= 0 then
+						if key <= p.map_max and buffer.readu32(p.map, key_off) ~= 0 then
 							ok = false
 							break
 						end
@@ -3470,16 +3481,17 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 						local j0 = j - 1
 						local e = buffer.readf64(src_entities, j0 * 8)
 						local key = ECS_ENTITY_T_LO(e)
+						local key_off = key * 4
 						local v2, v3
 						if map2 then
-							local idx = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+							local idx = if key > max2 then 0 else buffer.readu32(map2, key_off)
 							if idx == 0 then
 								continue
 							end
 							v2 = values2[idx]
 						end
 						if map3 then
-							local idx = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+							local idx = if key > max3 then 0 else buffer.readu32(map3, key_off)
 							if idx == 0 then
 								continue
 							end
@@ -3549,23 +3561,24 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					local j0 = j - 1
 					local e = buffer.readf64(src_entities, j0 * 8)
 					local key = ECS_ENTITY_T_LO(e)
+					local key_off = key * 4
 					local v2, v3, v4
 					if map2 then
-						local idx = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+						local idx = if key > max2 then 0 else buffer.readu32(map2, key_off)
 						if idx == 0 then
 							continue
 						end
 						v2 = values2[idx]
 					end
 					if map3 then
-						local idx = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+						local idx = if key > max3 then 0 else buffer.readu32(map3, key_off)
 						if idx == 0 then
 							continue
 						end
 						v3 = values3[idx]
 					end
 					if map4 then
-						local idx = if key > max4 then 0 else buffer.readu32(map4, key * 4)
+						local idx = if key > max4 then 0 else buffer.readu32(map4, key_off)
 						if idx == 0 then
 							continue
 						end
@@ -3715,51 +3728,52 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					local j0 = j - 1
 					local e = buffer.readf64(src_entities, j0 * 8)
 					local key = ECS_ENTITY_T_LO(e)
+					local key_off = key * 4
 					local v2, v3, v4, v5, v6, v7, v8
 					if kind2 == 1 then
-						local idx = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+						local idx = if key > max2 then 0 else buffer.readu32(map2, key_off)
 						if idx == 0 then
 							continue
 						end
 						v2 = values2[idx]
 					end
 					if kind3 == 1 then
-						local idx = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+						local idx = if key > max3 then 0 else buffer.readu32(map3, key_off)
 						if idx == 0 then
 							continue
 						end
 						v3 = values3[idx]
 					end
 					if kind4 == 1 then
-						local idx = if key > max4 then 0 else buffer.readu32(map4, key * 4)
+						local idx = if key > max4 then 0 else buffer.readu32(map4, key_off)
 						if idx == 0 then
 							continue
 						end
 						v4 = values4[idx]
 					end
 					if kind5 == 1 then
-						local idx = if key > max5 then 0 else buffer.readu32(map5, key * 4)
+						local idx = if key > max5 then 0 else buffer.readu32(map5, key_off)
 						if idx == 0 then
 							continue
 						end
 						v5 = values5[idx]
 					end
 					if kind6 == 1 then
-						local idx = if key > max6 then 0 else buffer.readu32(map6, key * 4)
+						local idx = if key > max6 then 0 else buffer.readu32(map6, key_off)
 						if idx == 0 then
 							continue
 						end
 						v6 = values6[idx]
 					end
 					if kind7 == 1 then
-						local idx = if key > max7 then 0 else buffer.readu32(map7, key * 4)
+						local idx = if key > max7 then 0 else buffer.readu32(map7, key_off)
 						if idx == 0 then
 							continue
 						end
 						v7 = values7[idx]
 					end
 					if kind8 == 1 then
-						local idx = if key > max8 then 0 else buffer.readu32(map8, key * 4)
+						local idx = if key > max8 then 0 else buffer.readu32(map8, key_off)
 						if idx == 0 then
 							continue
 						end
@@ -3768,7 +3782,7 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					local ok = true
 					for x = 1, n_sp_probe do
 						local p = sp_pools[x]
-						local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key * 4)
+						local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key_off)
 						if idx == 0 then
 							ok = false
 							break
@@ -3781,12 +3795,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					end
 
 					if sc_map then
-						if key > sc_max or buffer.readu32(sc_map, key * 4) == 0 then
+						if key > sc_max or buffer.readu32(sc_map, key_off) == 0 then
 							continue
 						end
 					elseif check_pools then
 						for _, p in check_pools :: { pool } do
-							if key > p.map_max or buffer.readu32(p.map, key * 4) == 0 then
+							if key > p.map_max or buffer.readu32(p.map, key_off) == 0 then
 								ok = false
 								break
 							end
@@ -3797,12 +3811,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					end
 
 					if swo_map then
-						if key <= swo_max and buffer.readu32(swo_map, key * 4) ~= 0 then
+						if key <= swo_max and buffer.readu32(swo_map, key_off) ~= 0 then
 							continue
 						end
 					elseif without_pools then
 						for _, p in without_pools :: { pool } do
-							if key <= p.map_max and buffer.readu32(p.map, key * 4) ~= 0 then
+							if key <= p.map_max and buffer.readu32(p.map, key_off) ~= 0 then
 								ok = false
 								break
 							end
@@ -4009,10 +4023,11 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 				local j0 = j - 1
 				local e = buffer.readf64(src_entities, j0 * 8)
 				local key = ECS_ENTITY_T_LO(e)
+				local key_off = key * 4
 				local ok = true
 				for x = 1, n_other_ks do
 					local p = other_pools[x]
-					local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key * 4)
+					local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key_off)
 					if idx == 0 then
 						ok = false
 						break
@@ -4024,12 +4039,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					continue
 				end
 				if sc_map then
-					if key > sc_max or buffer.readu32(sc_map, key * 4) == 0 then
+					if key > sc_max or buffer.readu32(sc_map, key_off) == 0 then
 						continue
 					end
 				elseif check_pools then
 					for _, p in check_pools :: { pool } do
-						if key > p.map_max or buffer.readu32(p.map, key * 4) == 0 then
+						if key > p.map_max or buffer.readu32(p.map, key_off) == 0 then
 							ok = false
 							break
 						end
@@ -4040,12 +4055,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 				end
 
 				if swo_map then
-					if key <= swo_max and buffer.readu32(swo_map, key * 4) ~= 0 then
+					if key <= swo_max and buffer.readu32(swo_map, key_off) ~= 0 then
 						continue
 					end
 				elseif without_pools then
 					for _, p in without_pools :: { pool } do
-						if key <= p.map_max and buffer.readu32(p.map, key * 4) ~= 0 then
+						if key <= p.map_max and buffer.readu32(p.map, key_off) ~= 0 then
 							ok = false
 							break
 						end
@@ -4213,9 +4228,10 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					for row = i, 1, -1 do
 						local e = entities[row]
 						local key = ECS_ENTITY_T_LO(e)
+						local key_off = key * 4
 						local v2, v3
 						if map2 then
-							local idx = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+							local idx = if key > max2 then 0 else buffer.readu32(map2, key_off)
 							if idx == 0 then
 								continue
 							end
@@ -4224,7 +4240,7 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 							v2 = col2[row]
 						end
 						if map3 then
-							local idx = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+							local idx = if key > max3 then 0 else buffer.readu32(map3, key_off)
 							if idx == 0 then
 								continue
 							end
@@ -4280,9 +4296,10 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 				for row = i, 1, -1 do
 					local e = entities[row]
 					local key = ECS_ENTITY_T_LO(e)
+					local key_off = key * 4
 					local v2, v3, v4
 					if map2 then
-						local idx = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+						local idx = if key > max2 then 0 else buffer.readu32(map2, key_off)
 						if idx == 0 then
 							continue
 						end
@@ -4291,7 +4308,7 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 						v2 = col2[row]
 					end
 					if map3 then
-						local idx = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+						local idx = if key > max3 then 0 else buffer.readu32(map3, key_off)
 						if idx == 0 then
 							continue
 						end
@@ -4300,7 +4317,7 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 						v3 = col3[row]
 					end
 					if map4 then
-						local idx = if key > max4 then 0 else buffer.readu32(map4, key * 4)
+						local idx = if key > max4 then 0 else buffer.readu32(map4, key_off)
 						if idx == 0 then
 							continue
 						end
@@ -4508,58 +4525,59 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 				for row = i, 1, -1 do
 					local e = entities[row]
 					local key = ECS_ENTITY_T_LO(e)
+					local key_off = key * 4
 					local v1, v2, v3, v4, v5, v6, v7, v8
 					if kind1 == 1 then
-						local idx = if key > max1 then 0 else buffer.readu32(map1, key * 4)
+						local idx = if key > max1 then 0 else buffer.readu32(map1, key_off)
 						if idx == 0 then
 							continue
 						end
 						v1 = values1[idx]
 					end
 					if kind2 == 1 then
-						local idx = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+						local idx = if key > max2 then 0 else buffer.readu32(map2, key_off)
 						if idx == 0 then
 							continue
 						end
 						v2 = values2[idx]
 					end
 					if kind3 == 1 then
-						local idx = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+						local idx = if key > max3 then 0 else buffer.readu32(map3, key_off)
 						if idx == 0 then
 							continue
 						end
 						v3 = values3[idx]
 					end
 					if kind4 == 1 then
-						local idx = if key > max4 then 0 else buffer.readu32(map4, key * 4)
+						local idx = if key > max4 then 0 else buffer.readu32(map4, key_off)
 						if idx == 0 then
 							continue
 						end
 						v4 = values4[idx]
 					end
 					if kind5 == 1 then
-						local idx = if key > max5 then 0 else buffer.readu32(map5, key * 4)
+						local idx = if key > max5 then 0 else buffer.readu32(map5, key_off)
 						if idx == 0 then
 							continue
 						end
 						v5 = values5[idx]
 					end
 					if kind6 == 1 then
-						local idx = if key > max6 then 0 else buffer.readu32(map6, key * 4)
+						local idx = if key > max6 then 0 else buffer.readu32(map6, key_off)
 						if idx == 0 then
 							continue
 						end
 						v6 = values6[idx]
 					end
 					if kind7 == 1 then
-						local idx = if key > max7 then 0 else buffer.readu32(map7, key * 4)
+						local idx = if key > max7 then 0 else buffer.readu32(map7, key_off)
 						if idx == 0 then
 							continue
 						end
 						v7 = values7[idx]
 					end
 					if kind8 == 1 then
-						local idx = if key > max8 then 0 else buffer.readu32(map8, key * 4)
+						local idx = if key > max8 then 0 else buffer.readu32(map8, key_off)
 						if idx == 0 then
 							continue
 						end
@@ -4568,7 +4586,7 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					local ok = true
 					for x = 1, n_sp_probe do
 						local p = sp_pools[x]
-						local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key * 4)
+						local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key_off)
 						if idx == 0 then
 							ok = false
 							break
@@ -4579,12 +4597,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 						continue
 					end
 					if sc_map then
-						if key > sc_max or buffer.readu32(sc_map, key * 4) == 0 then
+						if key > sc_max or buffer.readu32(sc_map, key_off) == 0 then
 							continue
 						end
 					elseif check_pools then
 						for _, p in check_pools :: { pool } do
-							if key > p.map_max or buffer.readu32(p.map, key * 4) == 0 then
+							if key > p.map_max or buffer.readu32(p.map, key_off) == 0 then
 								ok = false
 								break
 							end
@@ -4594,12 +4612,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 						end
 					end
 					if swo_map then
-						if key <= swo_max and buffer.readu32(swo_map, key * 4) ~= 0 then
+						if key <= swo_max and buffer.readu32(swo_map, key_off) ~= 0 then
 							continue
 						end
 					elseif without_pools then
 						for _, p in without_pools :: { pool } do
-							if key <= p.map_max and buffer.readu32(p.map, key * 4) ~= 0 then
+							if key <= p.map_max and buffer.readu32(p.map, key_off) ~= 0 then
 								ok = false
 								break
 							end
@@ -4744,10 +4762,11 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 			for row = i, 1, -1 do
 				local e = entities[row]
 				local key = ECS_ENTITY_T_LO(e)
+				local key_off = key * 4
 				local ok = true
 				for x = 1, n_df_ks do
 					local p = df_pools[x]
-					local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key * 4)
+					local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key_off)
 					if idx == 0 then
 						ok = false
 						break
@@ -4758,12 +4777,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					continue
 				end
 				if sc_map then
-					if key > sc_max or buffer.readu32(sc_map, key * 4) == 0 then
+					if key > sc_max or buffer.readu32(sc_map, key_off) == 0 then
 						continue
 					end
 				elseif check_pools then
 					for _, p in check_pools :: { pool } do
-						if key > p.map_max or buffer.readu32(p.map, key * 4) == 0 then
+						if key > p.map_max or buffer.readu32(p.map, key_off) == 0 then
 							ok = false
 							break
 						end
@@ -4773,12 +4792,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					end
 				end
 				if swo_map then
-					if key <= swo_max and buffer.readu32(swo_map, key * 4) ~= 0 then
+					if key <= swo_max and buffer.readu32(swo_map, key_off) ~= 0 then
 						continue
 					end
 				elseif without_pools then
 					for _, p in without_pools :: { pool } do
-						if key <= p.map_max and buffer.readu32(p.map, key * 4) ~= 0 then
+						if key <= p.map_max and buffer.readu32(p.map, key_off) ~= 0 then
 							ok = false
 							break
 						end
@@ -6796,14 +6815,16 @@ local function world_new(DEBUG: boolean?)
 				end
 				local key = ECS_ENTITY_T_LO(entity)
 				local map_max = sparse.map_max
-				if key <= map_max and buffer.readu32(sparse.map, key * 4) ~= 0 then
+				local map = sparse.map
+				local key_off = key * 4
+				if key <= map_max and buffer.readu32(map, key_off) ~= 0 then
 					return
 				end
 				local n = sparse.size + 1
 				if n > sparse.capacity or key > map_max then
 					pool_insert(sparse, entity, nil)
 				else
-					buffer.writeu32(sparse.map, key * 4, n)
+					buffer.writeu32(map, key_off, n)
 					buffer.writef64(sparse.entities, (n - 1) * 8, entity)
 					sparse.size = n
 				end
