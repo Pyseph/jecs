@@ -172,7 +172,8 @@ type archetype = {
 	data_ids: { i53 },
 	data_count: number,
 	columns_map: { [i53]: Column },
-	owned_columns_map: { [i53]: Column }
+	owned_columns_map: { [i53]: Column },
+	hook_flags: number,
 }
 
 type pool = {
@@ -420,6 +421,10 @@ local ECS_ID_HAS_BASES =                                           0b001000
 local ECS_ID_DONT_FRAGMENT =                                       0b010000
 
 local ECS_ID_MARKED_FOR_DELETE =                                   0b100000
+
+local ECS_HOOK_ON_ADD =                                               0b001
+local ECS_HOOK_ON_CHANGE =                                            0b010
+local ECS_HOOK_ON_REMOVE =                                            0b100
 local ECS_ID_MARKED_FOR_DELETE_CLEAR = bit32.bnot(ECS_ID_MARKED_FOR_DELETE)
 local ECS_ID_DELETE_TARGET =                                      0b1000000
 local ECS_ID_MASK =                                                0b000000
@@ -1527,13 +1532,24 @@ local function archetype_create(world: world, id_types: { i53 }, ty, prev: i53?)
 		type = ty,
 		types = id_types,
 		type_count = length,
-		idrs = idrs
+		idrs = idrs,
+		hook_flags = 0,
 	}
 
 	local all_flags = 0
+	local hook_flags = 0
 	for i, component_id in archetype.types do
 		local idr = id_record_ensure(world, component_id)
 		idrs[i] = idr
+		if idr.on_add ~= nil then
+			hook_flags = bit32.bor(hook_flags, ECS_HOOK_ON_ADD)
+		end
+		if idr.on_change ~= nil then
+			hook_flags = bit32.bor(hook_flags, ECS_HOOK_ON_CHANGE)
+		end
+		if idr.on_remove ~= nil then
+			hook_flags = bit32.bor(hook_flags, ECS_HOOK_ON_REMOVE)
+		end
 		local idr_flags = idr.flags
 		all_flags = bit32.bor(all_flags, idr_flags)
 		local is_tag = bit32.btest(idr_flags, ECS_ID_IS_TAG)
@@ -1569,6 +1585,7 @@ local function archetype_create(world: world, id_types: { i53 }, ty, prev: i53?)
 		end
 	end
 	archetype.data_count = data_count
+	archetype.hook_flags = hook_flags
 
 	if bit32.btest(all_flags, ECS_ID_DONT_FRAGMENT) then
 		error("archetype cannot contain a DontFragment id (use world:add/world:set)")
@@ -6361,21 +6378,24 @@ local function ecs_bulk_insert(world: world, entity: i53, ids: { i53 }, values: 
 		end
 	end
 
-	for i, id in ids do
-		if not to_map[id] then
-			continue
-		end
-
-		local idr = component_index[id]
-		if from_map[id] then
-			local on_change = idr.on_change
-			if on_change then
-				on_change(entity, id, values[i], from)
+	local to_hooks = to.hook_flags
+	if to_hooks ~= 0 and bit32.btest(to_hooks, ECS_HOOK_ON_ADD + ECS_HOOK_ON_CHANGE) then
+		for i, id in ids do
+			if not to_map[id] then
+				continue
 			end
-		else
-			local on_add = idr.on_add
-			if on_add then
-				on_add(entity, id, values[i], from)
+
+			local idr = component_index[id]
+			if from_map[id] then
+				local on_change = idr.on_change
+				if on_change then
+					on_change(entity, id, values[i], from)
+				end
+			else
+				local on_add = idr.on_add
+				if on_add then
+					on_add(entity, id, values[i], from)
+				end
 			end
 		end
 	end
@@ -6397,6 +6417,8 @@ local function ecs_bulk_remove(world: world, entity: i53, ids: { i53 })
 	local dst_types = table.clone(from.types) :: { i53 }
 
 	local df = r.df
+	local from_hooks = from.hook_flags
+	local check_on_remove = from_hooks ~= 0 and bit32.btest(from_hooks, ECS_HOOK_ON_REMOVE)
 
 	for i, id in ids do
 		if not columns_map[id] then
@@ -6414,13 +6436,13 @@ local function ecs_bulk_remove(world: world, entity: i53, ids: { i53 })
 			continue
 		end
 
-		local idr = component_index[id]
-
-		local on_remove = idr.on_remove
-		if on_remove then
-			on_remove(entity, id)
-			if from ~= r.archetype then
-				error(ON_REMOVE_STRUCTURAL_WARN)
+		if check_on_remove then
+			local on_remove = component_index[id].on_remove
+			if on_remove then
+				on_remove(entity, id)
+				if from ~= r.archetype then
+					error(ON_REMOVE_STRUCTURAL_WARN)
+				end
 			end
 		end
 		table.remove(dst_types, at)
@@ -6565,20 +6587,19 @@ local function world_new(DEBUG: boolean?)
 		local src = record.archetype
 		local column = src.owned_columns_map[id]
 		if column then
-			local idr = component_index[id]
 			column[record.row] = data
 
-			local on_change = idr.on_change
-			if on_change then
-				on_change(entity, id, data, src)
+			local hook_flags = src.hook_flags
+			if hook_flags ~= 0 and bit32.btest(hook_flags, ECS_HOOK_ON_CHANGE) then
+				local on_change = component_index[id].on_change
+				if on_change then
+					on_change(entity, id, data, src)
+				end
 			end
 		else
 			local to: archetype
-			local idr: componentrecord
+			local idr: componentrecord?
 			if ECS_IS_PAIR(id) then
-				local first = ECS_PAIR_FIRST(id)
-				idr = wildcard_records[first]
-
 				local edge = archetype_edges[src.id]
 				to = edge[id]
 				if to == nil then
@@ -6587,6 +6608,8 @@ local function world_new(DEBUG: boolean?)
 						dont_fragment_insert(world, record, entity, id, idr_df, data, true)
 						return
 					end
+					local first = ECS_PAIR_FIRST(id)
+					idr = wildcard_records[first]
 					if idr and (bit32.btest(idr.flags, ECS_ID_IS_EXCLUSIVE) == true) then
 						local cr = idr.records[src.id]
 						if cr then
@@ -6611,8 +6634,9 @@ local function world_new(DEBUG: boolean?)
 						edge[id] = to
 						archetype_edges[(to :: Archetype).id][id] = src
 					end
-				else
-					if bit32.btest(idr.flags, ECS_ID_IS_EXCLUSIVE) then
+				elseif src.hook_flags ~= 0 and bit32.btest(src.hook_flags, ECS_HOOK_ON_REMOVE) then
+					idr = wildcard_records[ECS_PAIR_FIRST(id)]
+					if idr and bit32.btest(idr.flags, ECS_ID_IS_EXCLUSIVE) then
 						local on_remove = idr.on_remove
 						if on_remove then
 							local cr = idr.records[src.id]
@@ -6627,11 +6651,12 @@ local function world_new(DEBUG: boolean?)
 					end
 				end
 			else
-				idr = component_index[id] or id_record_ensure(world, id)
-				if idr.sparse then
-					dont_fragment_insert(world, record, entity, id, idr, data, true)
+				local rec = component_index[id] or id_record_ensure(world, id)
+				if rec.sparse then
+					dont_fragment_insert(world, record, entity, id, rec, data, true)
 					return
 				end
+				idr = rec
 				local edges = archetype_edges
 				local edge = edges[src.id]
 
@@ -6654,9 +6679,12 @@ local function world_new(DEBUG: boolean?)
 			column = to.columns_map[id]
 			column[record.row] = data
 
-			local on_add = idr.on_add
-			if on_add then
-				on_add(entity, id, data, src)
+			local to_hooks = to.hook_flags
+		if to_hooks ~= 0 and bit32.btest(to_hooks, ECS_HOOK_ON_ADD) then
+				local on_add = (if idr then idr else component_index[id]).on_add
+				if on_add then
+					on_add(entity, id, data, src)
+				end
 			end
 		end
 	end
@@ -6672,12 +6700,9 @@ local function world_new(DEBUG: boolean?)
 			return
 		end
 		local to: archetype
-		local idr: componentrecord
+		local idr: componentrecord?
 
 		if ECS_IS_PAIR(id) then
-			local first = ECS_PAIR_FIRST(id)
-			idr = wildcard_records[first]
-
 			local edge = archetype_edges[src.id]
 			to = edge[id]
 			if to == nil then
@@ -6686,6 +6711,8 @@ local function world_new(DEBUG: boolean?)
 					dont_fragment_insert(world, record, entity, id, idr_df, nil, false)
 					return
 				end
+				local first = ECS_PAIR_FIRST(id)
+				idr = wildcard_records[first]
 				if idr and (bit32.btest(idr.flags, ECS_ID_IS_EXCLUSIVE) == true) then
 					local cr = idr.records[src.id]
 					if cr then
@@ -6710,8 +6737,9 @@ local function world_new(DEBUG: boolean?)
 					edge[id] = to
 					archetype_edges[(to :: Archetype).id][id] = src
 				end
-			else
-				if bit32.btest(idr.flags, ECS_ID_IS_EXCLUSIVE) then
+			elseif src.hook_flags ~= 0 and bit32.btest(src.hook_flags, ECS_HOOK_ON_REMOVE) then
+				idr = wildcard_records[ECS_PAIR_FIRST(id)]
+				if idr and bit32.btest(idr.flags, ECS_ID_IS_EXCLUSIVE) then
 					local on_remove = idr.on_remove
 					if on_remove then
 						local cr = idr.records[src.id]
@@ -6729,11 +6757,11 @@ local function world_new(DEBUG: boolean?)
 				end
 			end
 		else
-			idr = component_index[id] or id_record_ensure(world, id)
-			local sparse = idr.sparse
+			local rec = component_index[id] or id_record_ensure(world, id)
+			local sparse = rec.sparse
 			if sparse then
-				if idr.on_add then
-					dont_fragment_insert(world, record, entity, id, idr, nil, false)
+				if rec.on_add then
+					dont_fragment_insert(world, record, entity, id, rec, nil, false)
 					return
 				end
 				local key = ECS_ENTITY_T_LO(entity)
@@ -6754,6 +6782,7 @@ local function world_new(DEBUG: boolean?)
 				record.df = true
 				return
 			end
+			idr = rec
 			local edges = archetype_edges
 			local edge = edges[src.id]
 
@@ -6775,10 +6804,12 @@ local function world_new(DEBUG: boolean?)
 			end
 		end
 
-		local on_add = idr.on_add
-
-		if on_add then
-			on_add(entity, id, nil, src)
+		local to_hooks = to.hook_flags
+		if to_hooks ~= 0 and bit32.btest(to_hooks, ECS_HOOK_ON_ADD) then
+			local on_add = (if idr then idr else component_index[id]).on_add
+			if on_add then
+				on_add(entity, id, nil, src)
+			end
 		end
 	end
 
@@ -6885,11 +6916,19 @@ local function world_new(DEBUG: boolean?)
 						cr.on_add = on_add
 					end
 				end
+				for archetype_id in idr_pair.records do
+					local a = archetypes[archetype_id]
+					a.hook_flags = bit32.bor(a.hook_flags, ECS_HOOK_ON_ADD)
+				end
 				idr_pair.on_add = on_add
 			else
 				local idr = component_index[component]
 				if idr then
 					idr.on_add = on_add
+					for archetype_id in idr.records do
+						local a = archetypes[archetype_id]
+						a.hook_flags = bit32.bor(a.hook_flags, ECS_HOOK_ON_ADD)
+					end
 				end
 			end
 			world_set(world, component, EcsOnAdd, on_add)
@@ -6932,12 +6971,20 @@ local function world_new(DEBUG: boolean?)
 						cr.on_change = on_change
 					end
 				end
+				for archetype_id in idr_pair.records do
+					local a = archetypes[archetype_id]
+					a.hook_flags = bit32.bor(a.hook_flags, ECS_HOOK_ON_CHANGE)
+				end
 
 				idr_pair.on_change = on_change
 			else
 				local idr = component_index[component]
 				if idr then
 					idr.on_change = on_change
+					for archetype_id in idr.records do
+						local a = archetypes[archetype_id]
+						a.hook_flags = bit32.bor(a.hook_flags, ECS_HOOK_ON_CHANGE)
+					end
 				end
 			end
 
@@ -6978,12 +7025,20 @@ local function world_new(DEBUG: boolean?)
 						cr.on_remove = on_remove
 					end
 				end
+				for archetype_id in idr_pair.records do
+					local a = archetypes[archetype_id]
+					a.hook_flags = bit32.bor(a.hook_flags, ECS_HOOK_ON_REMOVE)
+				end
 
 				idr_pair.on_remove = on_remove
 			else
 				local idr = component_index[component]
 				if idr then
 					idr.on_remove = on_remove
+					for archetype_id in idr.records do
+						local a = archetypes[archetype_id]
+						a.hook_flags = bit32.bor(a.hook_flags, ECS_HOOK_ON_REMOVE)
+					end
 				end
 			end
 
@@ -7235,11 +7290,12 @@ local function world_new(DEBUG: boolean?)
 		local from = record.archetype
 
 		if from.owned_columns_map[id] then
-			local idr = component_index[id]
-			local on_remove = idr.on_remove
-
-			if on_remove then
-				on_remove(entity, id)
+			local from_hooks = from.hook_flags
+			if from_hooks ~= 0 and bit32.btest(from_hooks, ECS_HOOK_ON_REMOVE) then
+				local on_remove = component_index[id].on_remove
+				if on_remove then
+					on_remove(entity, id)
+				end
 			end
 
 			local to = archetype_traverse_remove(world, id, record.archetype)
@@ -7553,11 +7609,14 @@ local function world_new(DEBUG: boolean?)
 		local archetype = record.archetype
 		if archetype and record.row ~= 0 then
 			-- Hooks run while the archetype and component records are still valid.
-			local id_types = archetype.types
-			for i, cr in archetype.idrs do
-				local on_remove = cr.on_remove
-				if on_remove then
-					on_remove(entity, id_types[i], true)
+			local arch_hooks = archetype.hook_flags
+		if arch_hooks ~= 0 and bit32.btest(arch_hooks, ECS_HOOK_ON_REMOVE) then
+				local id_types = archetype.types
+				for i, cr in archetype.idrs do
+					local on_remove = cr.on_remove
+					if on_remove then
+						on_remove(entity, id_types[i], true)
+					end
 				end
 			end
 			-- An on_remove hook can move the entity, so row is read again.
@@ -7727,11 +7786,14 @@ local function world_new(DEBUG: boolean?)
 		if record.row == 0 then return end
 
 		local archetype = record.archetype
-		local id_types = archetype.types
-		for i, idr in archetype.idrs do
-			local on_remove = idr.on_remove
-			if on_remove then
-				on_remove(entity, id_types[i])
+		local arch_hooks = archetype.hook_flags
+		if arch_hooks ~= 0 and bit32.btest(arch_hooks, ECS_HOOK_ON_REMOVE) then
+			local id_types = archetype.types
+			for i, idr in archetype.idrs do
+				local on_remove = idr.on_remove
+				if on_remove then
+					on_remove(entity, id_types[i])
+				end
 			end
 		end
 		archetype_delete(world, record.archetype, record.row)
