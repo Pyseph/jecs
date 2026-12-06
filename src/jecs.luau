@@ -226,6 +226,7 @@ type world = {
 	archetype_index: { [string]: archetype },
 	archetypes: { [i53]: archetype },
 	component_index: Map<i53, componentrecord>,
+	wildcard_records: { [number]: componentrecord },
 	entity_index: entityindex,
 	ROOT_ARCHETYPE: archetype,
 
@@ -902,8 +903,7 @@ local function WORLD_TARGET(world: world, entity: i53, relation: i53, index: num
 		return nil
 	end
 
-	local r = ECS_PAIR(relation, EcsWildcard)
-	local idr = world.component_index[r]
+	local idr = world.wildcard_records[ECS_ENTITY_T_LO(relation)]
 
 	if not idr then
 		return nil
@@ -1180,17 +1180,22 @@ local function id_record_create(world: world, component_index: Map<i53, componen
 
 	component_index[id] = idr
 
-	if is_pair and relation ~= EcsWildcard and target ~= EcsWildcard then
-		local wc = ECS_PAIR(ECS_PAIR_FIRST(id :: number), EcsWildcard)
-		local idr_wc = component_index[wc]
-		if not idr_wc then
-			idr_wc = id_record_create(world, component_index, wc)
-		end
-		local wc_pairs = idr_wc.wildcard_pairs
-		if wc_pairs then
-			wc_pairs[id] = idr
-		else
-			idr_wc.wildcard_pairs = { [id] = idr }
+	if is_pair then
+		local first_lo = ECS_PAIR_FIRST(id :: number)
+		local second_lo = ECS_PAIR_SECOND(id :: number)
+		if second_lo == EcsWildcard and first_lo ~= EcsWildcard then
+			world.wildcard_records[first_lo] = idr
+		elseif first_lo ~= EcsWildcard and second_lo ~= EcsWildcard then
+			local idr_wc = world.wildcard_records[first_lo]
+			if not idr_wc then
+				idr_wc = id_record_create(world, component_index, ECS_PAIR(first_lo, EcsWildcard))
+			end
+			local wc_pairs = idr_wc.wildcard_pairs
+			if wc_pairs then
+				wc_pairs[id] = idr
+			else
+				idr_wc.wildcard_pairs = { [id] = idr }
+			end
 		end
 	end
 
@@ -1251,8 +1256,7 @@ local function dont_fragment_insert(world: world, record: record, entity: i53, i
 	end
 
 	if ECS_IS_PAIR(id) then
-		local wc = ECS_PAIR(ECS_PAIR_FIRST(id), EcsWildcard)
-		local idr_wc = world.component_index[wc]
+		local idr_wc = world.wildcard_records[ECS_PAIR_FIRST(id)]
 		local wsparse = idr_wc.sparse :: pool
 		if wsparse.exclusive then
 			local widx = pool_find(wsparse, entity)
@@ -1312,8 +1316,7 @@ local function dont_fragment_remove(world: world, entity: i53, id: i53, idr: com
 	pool_remove(sparse, idx, entity)
 
 	if ECS_IS_PAIR(id) then
-		local wc = ECS_PAIR(ECS_PAIR_FIRST(id), EcsWildcard)
-		local idr_wc = world.component_index[wc]
+		local idr_wc = world.wildcard_records[ECS_PAIR_FIRST(id)]
 		if idr_wc then
 			local wsparse = idr_wc.sparse :: pool
 			local widx = pool_find(wsparse, entity)
@@ -1821,10 +1824,16 @@ local function archetype_destroy(world: world, archetype: archetype)
 		-- Sparse storage can keep a record alive without any archetypes.
 		if size == 0 and not idr.sparse and (not idr.dont_fragment_pairs or next(idr.dont_fragment_pairs) == nil) then
 			component_index[id] = nil :: any
-			if ECS_IS_PAIR(id) and not ECS_ID_IS_WILDCARD(id) then
-				local wildcard = component_index[ECS_PAIR(ECS_PAIR_FIRST(id), EcsWildcard)]
-				if wildcard and wildcard.wildcard_pairs then
-					wildcard.wildcard_pairs[id] = nil
+			if ECS_IS_PAIR(id) then
+				local first = ECS_PAIR_FIRST(id)
+				local second = ECS_PAIR_SECOND(id)
+				if second == EcsWildcard and first ~= EcsWildcard then
+					world.wildcard_records[first] = nil :: any
+				elseif first ~= EcsWildcard and second ~= EcsWildcard then
+					local wildcard = world.wildcard_records[first]
+					if wildcard and wildcard.wildcard_pairs then
+						wildcard.wildcard_pairs[id] = nil
+					end
 				end
 			end
 		end
@@ -6320,7 +6329,7 @@ local function ecs_bulk_insert(world: world, entity: i53, ids: { i53 }, values: 
 		if dst == nil then
 			local cr: number?
 			if ECS_IS_PAIR(id) then
-				local idr_wc = component_index[ECS_PAIR(ECS_PAIR_FIRST(id), EcsWildcard)]
+				local idr_wc = world.wildcard_records[ECS_PAIR_FIRST(id)]
 				if idr_wc and bit32.btest(idr_wc.flags, ECS_ID_IS_EXCLUSIVE) then
 					cr = idr_wc.records[to.id]
 				end
@@ -6347,7 +6356,7 @@ local function ecs_bulk_insert(world: world, entity: i53, ids: { i53 }, values: 
 		end
 
 		if #dst.types == #to.types then
-			local prev = to.types[component_index[ECS_PAIR(ECS_PAIR_FIRST(id), EcsWildcard)].records[to.id]]
+			local prev = to.types[world.wildcard_records[ECS_PAIR_FIRST(id)].records[to.id]]
 			if from.owned_columns_map[prev] then
 				if not replaced then
 					replaced = { prev }
@@ -6484,6 +6493,7 @@ local function world_new(DEBUG: boolean?)
 	}
 
 	local component_index = table.create(EcsRest) :: Map<i53, componentrecord>
+	local wildcard_records = {} :: { [number]: componentrecord }
 
 	local archetype_index = {} :: { [string]: archetype }
 	local archetypes = {} :: Map<i53, archetype>
@@ -6507,6 +6517,7 @@ local function world_new(DEBUG: boolean?)
 		exclusive_back_edges = exclusive_back_edges,
 
 		component_index = component_index,
+		wildcard_records = wildcard_records,
 		entity_index = entity_index,
 		ROOT_ARCHETYPE = nil :: any,
 
@@ -6652,8 +6663,7 @@ local function world_new(DEBUG: boolean?)
 			local idr: componentrecord
 			if ECS_IS_PAIR(id) then
 				local first = ECS_PAIR_FIRST(id)
-				local wc = ECS_PAIR(first, EcsWildcard)
-				idr = component_index[wc]
+				idr = wildcard_records[first]
 
 				local edge = archetype_edges[src.id]
 				to = edge[id]
@@ -6682,7 +6692,7 @@ local function world_new(DEBUG: boolean?)
 					if not to then
 						to = find_archetype_with(world, id, src)
 						if not idr then
-							idr = component_index[wc]
+							idr = wildcard_records[first]
 						end
 						edge[id] = to
 						archetype_edges[(to :: Archetype).id][id] = src
@@ -6752,8 +6762,7 @@ local function world_new(DEBUG: boolean?)
 
 		if ECS_IS_PAIR(id) then
 			local first = ECS_PAIR_FIRST(id)
-			local wc = ECS_PAIR(first, EcsWildcard)
-			idr = component_index[wc]
+			idr = wildcard_records[first]
 
 			local edge = archetype_edges[src.id]
 			to = edge[id]
@@ -6782,7 +6791,7 @@ local function world_new(DEBUG: boolean?)
 				if not to then
 					to = find_archetype_with(world, id, src)
 					if not idr then
-						idr = component_index[wc]
+						idr = wildcard_records[first]
 					end
 					edge[id] = to
 					archetype_edges[(to :: Archetype).id][id] = src
@@ -6953,7 +6962,7 @@ local function world_new(DEBUG: boolean?)
 				table.insert(listeners, existing_hook)
 			end
 
-			local idr_pair = component_index[ECS_PAIR(component, EcsWildcard)]
+			local idr_pair = wildcard_records[ECS_ENTITY_T_LO(component)]
 
 			if idr_pair then
 				local wc_pairs = idr_pair.wildcard_pairs
@@ -7000,7 +7009,7 @@ local function world_new(DEBUG: boolean?)
 				table.insert(listeners, existing_hook)
 			end
 
-			local idr_pair = component_index[ECS_PAIR(component, EcsWildcard)]
+			local idr_pair = wildcard_records[ECS_ENTITY_T_LO(component)]
 
 			if idr_pair then
 				local wc_pairs = idr_pair.wildcard_pairs
@@ -7046,7 +7055,7 @@ local function world_new(DEBUG: boolean?)
 				table.insert(listeners, existing_hook)
 			end
 
-			local idr_pair = component_index[ECS_PAIR(component, EcsWildcard)]
+			local idr_pair = wildcard_records[ECS_ENTITY_T_LO(component)]
 
 			if idr_pair then
 				local wc_pairs = idr_pair.wildcard_pairs
@@ -7136,14 +7145,13 @@ local function world_new(DEBUG: boolean?)
 			return nil
 		end
 
-		local r = ECS_PAIR(relation, EcsWildcard)
-		local idr = component_index[r]
+		local idr = wildcard_records[ECS_ENTITY_T_LO(relation)]
 
 		if not idr then
 			return nil
 		end
 
-			local archetype_id = archetype.id
+		local archetype_id = archetype.id
 		local count = idr.counts[archetype_id]
 		if not count then
 			local wsparse = idr.sparse
@@ -7184,7 +7192,24 @@ local function world_new(DEBUG: boolean?)
 	end
 
 	local function world_parent(world: world, entity: i53): i53?
-		return world_target(world, entity, EcsChildOf, 0)
+		local record = entity_index_try_get_unsafe(entity)
+		if not record then
+			return nil
+		end
+		local idr = wildcard_records[EcsChildOf]
+		if not idr then
+			return nil
+		end
+		local archetype = record.archetype
+		local start = idr.records[archetype.id]
+		if not start then
+			return nil
+		end
+		local pair_id = archetype.types[start]
+		if not pair_id then
+			return nil
+		end
+		return entity_index_get_alive(entity_index, ECS_PAIR_SECOND(pair_id))
 	end
 
 	local function world_entity(world: world, entity: i53?): i53
@@ -7341,7 +7366,7 @@ local function world_new(DEBUG: boolean?)
 
 			local idr_t = component_index[tgt]
 			local idr = component_index[entity]
-			local idr_r = component_index[rel]
+			local idr_r = wildcard_records[ECS_ENTITY_T_LO(entity)]
 
 			if idr then
 				if bit32.btest(idr.flags, ECS_ID_MARKED_FOR_DELETE) then
@@ -7734,6 +7759,7 @@ local function world_new(DEBUG: boolean?)
 		pool_reset(wsparse)
 		world.df_records[rel] = nil :: any
 		component_index[rel] = nil :: any
+		wildcard_records[ECS_PAIR_FIRST(rel)] = nil :: any
 	end
 
 	function dont_fragment_delete_target(idr_t: componentrecord)
@@ -7759,7 +7785,7 @@ local function world_new(DEBUG: boolean?)
 				end
 			end
 			component_index[pair_id] = nil :: any
-			local idr_wc = component_index[ECS_PAIR(ECS_PAIR_FIRST(pair_id), EcsWildcard)]
+			local idr_wc = wildcard_records[ECS_PAIR_FIRST(pair_id)]
 			if idr_wc then
 				local wc_pairs = idr_wc.wildcard_pairs
 				if wc_pairs then
@@ -8060,7 +8086,7 @@ local function world_new(DEBUG: boolean?)
 		-- and it could not tell a late trait removal from delete cleanup.
 		local function trait_guard(entity: i53, id: i53)
 			local component_index = world.component_index
-			if component_index[entity] ~= nil or component_index[ECS_PAIR(entity, EcsWildcard)] ~= nil then
+			if component_index[entity] ~= nil or wildcard_records[ECS_ENTITY_T_LO(entity)] ~= nil then
 				error(ECS_DEBUG_ERROR_TRAIT_IN_USE)
 			end
 		end
