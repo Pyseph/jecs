@@ -162,12 +162,18 @@ export type observer = {
 type archetype = {
 	id: number,
 	types: { i53 },
+	type_count: number,
 	idrs: { componentrecord },
 	type: string,
 	entities: { i53 },
+	count: number,
 	columns: { Column },
+	data_columns: { Column },
+	data_ids: { i53 },
+	data_count: number,
 	columns_map: { [i53]: Column },
-	owned_columns_map: { [i53]: Column }
+	owned_columns_map: { [i53]: Column },
+	hook_flags: number,
 }
 
 type pool = {
@@ -226,6 +232,7 @@ type world = {
 	archetype_index: { [string]: archetype },
 	archetypes: { [i53]: archetype },
 	component_index: Map<i53, componentrecord>,
+	wildcard_records: { [number]: componentrecord },
 	entity_index: entityindex,
 	ROOT_ARCHETYPE: archetype,
 
@@ -414,6 +421,10 @@ local ECS_ID_HAS_BASES =                                           0b001000
 local ECS_ID_DONT_FRAGMENT =                                       0b010000
 
 local ECS_ID_MARKED_FOR_DELETE =                                   0b100000
+
+local ECS_HOOK_ON_ADD =                                               0b001
+local ECS_HOOK_ON_CHANGE =                                            0b010
+local ECS_HOOK_ON_REMOVE =                                            0b100
 local ECS_ID_MARKED_FOR_DELETE_CLEAR = bit32.bnot(ECS_ID_MARKED_FOR_DELETE)
 local ECS_ID_DELETE_TARGET =                                      0b1000000
 local ECS_ID_MASK =                                                0b000000
@@ -757,62 +768,73 @@ end
 
 local function archetype_move(
 	entity_index: entityindex,
-	entity: i53,
 	to: archetype,
 	dst_row: i24,
 	from: archetype,
 	src_row: i24
 )
-	local src_columns = from.columns
-	local dst_entities = to.entities
 	local src_entities = from.entities
+	local last = from.count
+	local from_n = from.data_count
 
-	local last = #src_entities
-	local id_types = from.types
-	local columns_map = to.owned_columns_map
-
-	if src_row ~= last then
-		for i, column in src_columns do
-			if column == NULL_ARRAY then
-				continue
+	if from_n > 0 then
+		local src_cols = from.data_columns
+		if from_n == to.data_count and from.type_count ~= to.type_count then
+			local to_cols = to.data_columns
+			if src_row ~= last then
+				for i = 1, from_n do
+					local col = src_cols[i]
+					to_cols[i][dst_row] = col[src_row]
+					col[src_row] = col[last]
+					col[last] = nil
+				end
+			else
+				for i = 1, from_n do
+					local col = src_cols[i]
+					to_cols[i][dst_row] = col[src_row]
+					col[last] = nil
+				end
 			end
-			local dst_column = columns_map[id_types[i]]
-			if dst_column then
-				dst_column[dst_row] = column[src_row]
+		else
+			local src_ids = from.data_ids
+			local columns_map = to.owned_columns_map
+			if src_row ~= last then
+				for i = 1, from_n do
+					local col = src_cols[i]
+					local dst = columns_map[src_ids[i]]
+					if dst then
+						dst[dst_row] = col[src_row]
+					end
+					col[src_row] = col[last]
+					col[last] = nil
+				end
+			else
+				for i = 1, from_n do
+					local col = src_cols[i]
+					local dst = columns_map[src_ids[i]]
+					if dst then
+						dst[dst_row] = col[src_row]
+					end
+					col[last] = nil
+				end
 			end
-
-			column[src_row] = column[last]
-			column[last] = nil
-		end
-
-		local e2 = src_entities[last]
-		src_entities[src_row] = e2
-
-		local sparse_array = entity_index.sparse_array
-		local record2 = sparse_array[ECS_ID(e2)]
-		record2.row = src_row
-	else
-		for i, column in src_columns do
-			if column == NULL_ARRAY then
-				continue
-			end
-			local dst_column = columns_map[id_types[i]]
-			if dst_column then
-				dst_column[dst_row] = column[src_row]
-			end
-
-			column[last] = nil
 		end
 	end
 
+	if src_row ~= last then
+		local e2 = src_entities[last]
+		src_entities[src_row] = e2
+		entity_index.sparse_array[ECS_ENTITY_T_LO(e2)].row = src_row
+	end
+
 	src_entities[last] = nil
-	dst_entities[dst_row] = entity
+	from.count = last - 1
 end
 
 local function archetype_append(entity: i53, archetype: archetype): number
-	local entities = archetype.entities
-	local length = #entities + 1
-	entities[length] = entity
+	local length = archetype.count + 1
+	archetype.entities[length] = entity
+	archetype.count = length
 	return length
 end
 
@@ -827,7 +849,7 @@ local function entity_move(entity_index: entityindex, entity: i53, record: recor
 	local sourceRow = record.row
 	local from = record.archetype
 	local dst_row = archetype_append(entity, to)
-	archetype_move(entity_index, entity, to, dst_row, from, sourceRow)
+	archetype_move(entity_index, to, dst_row, from, sourceRow)
 	record.archetype = to
 	record.row = dst_row
 end
@@ -902,8 +924,7 @@ local function WORLD_TARGET(world: world, entity: i53, relation: i53, index: num
 		return nil
 	end
 
-	local r = ECS_PAIR(relation, EcsWildcard)
-	local idr = world.component_index[r]
+	local idr = world.wildcard_records[ECS_ENTITY_T_LO(relation)]
 
 	if not idr then
 		return nil
@@ -1062,7 +1083,8 @@ local function pool_erase(pool: pool, e: i53)
 		return
 	end
 	local map = pool.map
-	local idx = buffer.readu32(map, key * 4)
+	local key_off = key * 4
+	local idx = buffer.readu32(map, key_off)
 	if idx == 0 then
 		return
 	end
@@ -1076,7 +1098,7 @@ local function pool_erase(pool: pool, e: i53)
 		values[idx] = values[n]
 	end
 	values[n] = nil
-	buffer.writeu32(map, key * 4, 0)
+	buffer.writeu32(map, key_off, 0)
 	pool.size = n - 1
 end
 
@@ -1179,17 +1201,22 @@ local function id_record_create(world: world, component_index: Map<i53, componen
 
 	component_index[id] = idr
 
-	if is_pair and relation ~= EcsWildcard and target ~= EcsWildcard then
-		local wc = ECS_PAIR(ECS_PAIR_FIRST(id :: number), EcsWildcard)
-		local idr_wc = component_index[wc]
-		if not idr_wc then
-			idr_wc = id_record_create(world, component_index, wc)
-		end
-		local wc_pairs = idr_wc.wildcard_pairs
-		if wc_pairs then
-			wc_pairs[id] = idr
-		else
-			idr_wc.wildcard_pairs = { [id] = idr }
+	if is_pair then
+		local first_lo = ECS_PAIR_FIRST(id :: number)
+		local second_lo = ECS_PAIR_SECOND(id :: number)
+		if second_lo == EcsWildcard and first_lo ~= EcsWildcard then
+			world.wildcard_records[first_lo] = idr
+		elseif first_lo ~= EcsWildcard and second_lo ~= EcsWildcard then
+			local idr_wc = world.wildcard_records[first_lo]
+			if not idr_wc then
+				idr_wc = id_record_create(world, component_index, ECS_PAIR(first_lo, EcsWildcard))
+			end
+			local wc_pairs = idr_wc.wildcard_pairs
+			if wc_pairs then
+				wc_pairs[id] = idr
+			else
+				idr_wc.wildcard_pairs = { [id] = idr }
+			end
 		end
 	end
 
@@ -1250,8 +1277,7 @@ local function dont_fragment_insert(world: world, record: record, entity: i53, i
 	end
 
 	if ECS_IS_PAIR(id) then
-		local wc = ECS_PAIR(ECS_PAIR_FIRST(id), EcsWildcard)
-		local idr_wc = world.component_index[wc]
+		local idr_wc = world.wildcard_records[ECS_PAIR_FIRST(id)]
 		local wsparse = idr_wc.sparse :: pool
 		if wsparse.exclusive then
 			local widx = pool_find(wsparse, entity)
@@ -1311,8 +1337,7 @@ local function dont_fragment_remove(world: world, entity: i53, id: i53, idr: com
 	pool_remove(sparse, idx, entity)
 
 	if ECS_IS_PAIR(id) then
-		local wc = ECS_PAIR(ECS_PAIR_FIRST(id), EcsWildcard)
-		local idr_wc = world.component_index[wc]
+		local idr_wc = world.wildcard_records[ECS_PAIR_FIRST(id)]
 		if idr_wc then
 			local wsparse = idr_wc.sparse :: pool
 			local widx = pool_find(wsparse, entity)
@@ -1341,9 +1366,10 @@ end
 local function dont_fragment_entity_sweep(world: world, entity: i53, deleted: boolean?)
 	local component_index = world.component_index
 	local key = ECS_ENTITY_T_LO(entity)
+	local key_off = key * 4
 	for id, idr in world.df_records do
 		local sparse = idr.sparse :: pool
-		local idx = if key > sparse.map_max then 0 else buffer.readu32(sparse.map, key * 4)
+		local idx = if key > sparse.map_max then 0 else buffer.readu32(sparse.map, key_off)
 		if idx == 0 then
 			continue
 		end
@@ -1352,7 +1378,7 @@ local function dont_fragment_entity_sweep(world: world, entity: i53, deleted: bo
 			if sparse.exclusive then
 				local idr_p = component_index[v]
 				local psparse = idr_p.sparse :: pool
-				local pidx = if key > psparse.map_max then 0 else buffer.readu32(psparse.map, key * 4)
+				local pidx = if key > psparse.map_max then 0 else buffer.readu32(psparse.map, key_off)
 				if pidx ~= 0 then
 					local on_remove = idr_p.on_remove
 					if on_remove then
@@ -1368,7 +1394,7 @@ local function dont_fragment_entity_sweep(world: world, entity: i53, deleted: bo
 					local pair_id = v[i]
 					local idr_p = component_index[pair_id]
 					local psparse = idr_p.sparse :: pool
-					local pidx = if key > psparse.map_max then 0 else buffer.readu32(psparse.map, key * 4)
+					local pidx = if key > psparse.map_max then 0 else buffer.readu32(psparse.map, key_off)
 					if pidx ~= 0 then
 						local on_remove = idr_p.on_remove
 						if on_remove then
@@ -1487,29 +1513,53 @@ local function archetype_create(world: world, id_types: { i53 }, ty, prev: i53?)
 	local length = #id_types
 	local columns = (table.create(length) :: any) :: { Column }
 	local idrs = (table.create(length) :: any) :: { componentrecord }
+	local data_columns = {} :: { Column }
+	local data_ids = {} :: { i53 }
+	local data_count = 0
 
 	local columns_map: { [i53]: Column } = {}
 
 	local archetype: archetype = {
 		columns = columns,
+		data_columns = data_columns,
+		data_ids = data_ids,
+		data_count = 0,
 		columns_map = columns_map,
 		owned_columns_map = columns_map,
 		entities = {},
+		count = 0,
 		id = archetype_id,
 		type = ty,
 		types = id_types,
-		idrs = idrs
+		type_count = length,
+		idrs = idrs,
+		hook_flags = 0,
 	}
 
 	local all_flags = 0
+	local hook_flags = 0
 	for i, component_id in archetype.types do
 		local idr = id_record_ensure(world, component_id)
 		idrs[i] = idr
+		if idr.on_add ~= nil then
+			hook_flags = bit32.bor(hook_flags, ECS_HOOK_ON_ADD)
+		end
+		if idr.on_change ~= nil then
+			hook_flags = bit32.bor(hook_flags, ECS_HOOK_ON_CHANGE)
+		end
+		if idr.on_remove ~= nil then
+			hook_flags = bit32.bor(hook_flags, ECS_HOOK_ON_REMOVE)
+		end
 		local idr_flags = idr.flags
 		all_flags = bit32.bor(all_flags, idr_flags)
 		local is_tag = bit32.btest(idr_flags, ECS_ID_IS_TAG)
 		local column = if is_tag then NULL_ARRAY else {}
 		columns[i] = column
+		if not is_tag then
+			data_count += 1
+			data_columns[data_count] = column
+			data_ids[data_count] = component_id
+		end
 
 		archetype_append_to_records(idr, archetype_id, columns_map, component_id :: number, i, column)
 
@@ -1534,6 +1584,8 @@ local function archetype_create(world: world, id_types: { i53 }, ty, prev: i53?)
 			archetype_append_to_records(idr_t, archetype_id, columns_map, t, i, column)
 		end
 	end
+	archetype.data_count = data_count
+	archetype.hook_flags = hook_flags
 
 	if bit32.btest(all_flags, ECS_ID_DONT_FRAGMENT) then
 		error("archetype cannot contain a DontFragment id (use world:add/world:set)")
@@ -1720,47 +1772,32 @@ local function archetype_traverse_add(world: world, id: i53, from: archetype): a
 	return to
 end
 
-local function archetype_fast_delete_last(columns: { Column }, column_count: number)
-	for i, column in columns do
-		if column ~= NULL_ARRAY then
-			column[column_count] = nil
-		end
-	end
-end
-
-local function archetype_fast_delete(columns: { Column }, column_count: number, row: number)
-	for i, column in columns do
-		if column ~= NULL_ARRAY then
-			column[row] = column[column_count]
-			column[column_count] = nil
-		end
-	end
-end
-
 local function archetype_delete(world: world, archetype: archetype, row: number)
-	local entity_index = world.entity_index
-	local columns = archetype.columns
 	local entities = archetype.entities
-	local column_count = #entities
-	local last = #entities
-	local move = entities[last]
+	local last = archetype.count
+	local data_columns = archetype.data_columns
+	local data_count = archetype.data_count
 
 	if row ~= last then
-		local record_to_move = entity_index_try_get_any(entity_index, move)
+		local move = entities[last]
+		local record_to_move = world.entity_index.sparse_array[ECS_ENTITY_T_LO(move)]
 		if record_to_move then
 			record_to_move.row = row
 		end
-
 		entities[row] = move
+		for i = 1, data_count do
+			local col = data_columns[i]
+			col[row] = col[last]
+			col[last] = nil
+		end
+	else
+		for i = 1, data_count do
+			data_columns[i][last] = nil
+		end
 	end
 
 	entities[last] = nil :: any
-
-	if row == last then
-		archetype_fast_delete_last(columns, column_count)
-	else
-		archetype_fast_delete(columns, column_count, row)
-	end
+	archetype.count = last - 1
 end
 
 
@@ -1771,7 +1808,7 @@ local function archetype_destroy(world: world, archetype: archetype)
 	if world.archetypes[archetype.id] ~= archetype then
 		return
 	end
-	if #archetype.entities > 0 then
+	if archetype.count > 0 then
 		return
 	end
 
@@ -1819,10 +1856,16 @@ local function archetype_destroy(world: world, archetype: archetype)
 		-- Sparse storage can keep a record alive without any archetypes.
 		if size == 0 and not idr.sparse and (not idr.dont_fragment_pairs or next(idr.dont_fragment_pairs) == nil) then
 			component_index[id] = nil :: any
-			if ECS_IS_PAIR(id) and not ECS_ID_IS_WILDCARD(id) then
-				local wildcard = component_index[ECS_PAIR(ECS_PAIR_FIRST(id), EcsWildcard)]
-				if wildcard and wildcard.wildcard_pairs then
-					wildcard.wildcard_pairs[id] = nil
+			if ECS_IS_PAIR(id) then
+				local first = ECS_PAIR_FIRST(id)
+				local second = ECS_PAIR_SECOND(id)
+				if second == EcsWildcard and first ~= EcsWildcard then
+					world.wildcard_records[first] = nil :: any
+				elseif first ~= EcsWildcard and second ~= EcsWildcard then
+					local wildcard = world.wildcard_records[first]
+					if wildcard and wildcard.wildcard_pairs then
+						wildcard.wildcard_pairs[id] = nil
+					end
 				end
 			end
 		end
@@ -1852,11 +1895,12 @@ local function query_archetypes(query: query, override: boolean?)
 		local df_enabled = world.df_enabled
 
 		local idr: componentrecord?
+		local leading_idx = 0
 		local with = query.filter_with
 		local df_with: { i53 }?
 		local df_union_with: { i53 }?
 		local has_recordless = false
-		for _, id in with do
+		for i, id in with do
 			local map = component_index[id]
 			if not map then
 				has_recordless = true
@@ -1895,6 +1939,7 @@ local function query_archetypes(query: query, override: boolean?)
 
 			if idr == nil or (map.size :: number) < (idr.size :: number) then
 				idr = map
+				leading_idx = i
 			end
 		end
 
@@ -1970,7 +2015,76 @@ local function query_archetypes(query: query, override: boolean?)
 		end
 
 		local n_compatible = 0
-		for _, archetype_id in idr.cache do
+		local cache = idr.cache
+		if without == nil and frag_with == with then
+			local n_with = #with
+			if n_with == 1 then
+				for _, archetype_id in cache do
+					local archetype = archetypes[archetype_id]
+					if archetype then
+						n_compatible += 1
+						compatible_archetypes[n_compatible] = archetype
+					end
+				end
+			elseif n_with == 2 then
+				local c1 = with[if leading_idx == 1 then 2 else 1]
+				for _, archetype_id in cache do
+					local archetype = archetypes[archetype_id]
+					if archetype and archetype.columns_map[c1] then
+						n_compatible += 1
+						compatible_archetypes[n_compatible] = archetype
+					end
+				end
+			elseif n_with == 3 then
+				local c1 = with[if leading_idx == 1 then 2 else 1]
+				local c2 = with[if leading_idx == 3 then 2 else 3]
+				for _, archetype_id in cache do
+					local archetype = archetypes[archetype_id]
+					if archetype then
+						local cm = archetype.columns_map
+						if cm[c1] and cm[c2] then
+							n_compatible += 1
+							compatible_archetypes[n_compatible] = archetype
+						end
+					end
+				end
+			elseif n_with == 4 then
+				local c1 = with[if leading_idx == 1 then 2 else 1]
+				local c2 = with[if leading_idx <= 2 then 3 else 2]
+				local c3 = with[if leading_idx == 4 then 3 else 4]
+				for _, archetype_id in cache do
+					local archetype = archetypes[archetype_id]
+					if archetype then
+						local cm = archetype.columns_map
+						if cm[c1] and cm[c2] and cm[c3] then
+							n_compatible += 1
+							compatible_archetypes[n_compatible] = archetype
+						end
+					end
+				end
+			else
+				for _, archetype_id in cache do
+					local archetype = archetypes[archetype_id]
+					if archetype then
+						local cm = archetype.columns_map
+						local ok = true
+						for j = 1, n_with do
+							if j ~= leading_idx and not cm[with[j]] then
+								ok = false
+								break
+							end
+						end
+						if ok then
+							n_compatible += 1
+							compatible_archetypes[n_compatible] = archetype
+						end
+					end
+				end
+			end
+			return compatible_archetypes
+		end
+
+		for _, archetype_id in cache do
 			local archetype = archetypes[archetype_id]
 			if archetype == nil then
 				continue
@@ -2474,8 +2588,9 @@ local function query_iter_df_plan(query: query): () -> (i53, ...any)
 				ok = true
 			elseif kind == OP_UNION_NOT then
 				ok = true
+				local key_off = key * 4
 				for _, p in op.pools :: { pool } do
-					if key <= p.map_max and buffer.readu32(p.map, key * 4) ~= 0 then
+					if key <= p.map_max and buffer.readu32(p.map, key_off) ~= 0 then
 						ok = false
 						break
 					end
@@ -2493,8 +2608,9 @@ local function query_iter_df_plan(query: query): () -> (i53, ...any)
 					ok = true
 				else
 					ok = false
+					local key_off = key * 4
 					for _, p in op.pools :: { pool } do
-						local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key * 4)
+						local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key_off)
 						if idx ~= 0 then
 							if op.k ~= 0 then
 								output[op.k] = p.values[idx]
@@ -2507,9 +2623,10 @@ local function query_iter_df_plan(query: query): () -> (i53, ...any)
 			else -- OP_UNION_DEDUPE
 				ok = true
 				local pools = op.pools :: { pool }
+				local key_off = key * 4
 				for j = 1, src3 - 1 do
 					local p = pools[j]
-					if key <= p.map_max and buffer.readu32(p.map, key * 4) ~= 0 then
+					if key <= p.map_max and buffer.readu32(p.map, key_off) ~= 0 then
 						ok = false
 						break
 					end
@@ -2783,11 +2900,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 							local j = i - 1
 							local e = buffer.readf64(src_entities, j * 8)
 							local key = ECS_ENTITY_T_LO(e)
-							local idx2 = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+							local key_off = key * 4
+							local idx2 = if key > max2 then 0 else buffer.readu32(map2, key_off)
 							if idx2 == 0 then
 								continue
 							end
-							local idx3 = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+							local idx3 = if key > max3 then 0 else buffer.readu32(map3, key_off)
 							if idx3 == 0 then
 								continue
 							end
@@ -2819,11 +2937,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 						local j = i - 1
 						local e = buffer.readf64(src_entities, j * 8)
 						local key = ECS_ENTITY_T_LO(e)
-						local idx2 = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+						local key_off = key * 4
+						local idx2 = if key > max2 then 0 else buffer.readu32(map2, key_off)
 						if idx2 == 0 then
 							continue
 						end
-						local idx3 = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+						local idx3 = if key > max3 then 0 else buffer.readu32(map3, key_off)
 						if idx3 == 0 then
 							continue
 						end
@@ -2864,15 +2983,16 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 							local j = i - 1
 							local e = buffer.readf64(src_entities, j * 8)
 							local key = ECS_ENTITY_T_LO(e)
-							local idx2 = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+							local key_off = key * 4
+							local idx2 = if key > max2 then 0 else buffer.readu32(map2, key_off)
 							if idx2 == 0 then
 								continue
 							end
-							local idx3 = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+							local idx3 = if key > max3 then 0 else buffer.readu32(map3, key_off)
 							if idx3 == 0 then
 								continue
 							end
-							local idx4 = if key > max4 then 0 else buffer.readu32(map4, key * 4)
+							local idx4 = if key > max4 then 0 else buffer.readu32(map4, key_off)
 							if idx4 == 0 then
 								continue
 							end
@@ -2908,15 +3028,16 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 						local j = i - 1
 						local e = buffer.readf64(src_entities, j * 8)
 						local key = ECS_ENTITY_T_LO(e)
-						local idx2 = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+						local key_off = key * 4
+						local idx2 = if key > max2 then 0 else buffer.readu32(map2, key_off)
 						if idx2 == 0 then
 							continue
 						end
-						local idx3 = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+						local idx3 = if key > max3 then 0 else buffer.readu32(map3, key_off)
 						if idx3 == 0 then
 							continue
 						end
-						local idx4 = if key > max4 then 0 else buffer.readu32(map4, key * 4)
+						local idx4 = if key > max4 then 0 else buffer.readu32(map4, key_off)
 						if idx4 == 0 then
 							continue
 						end
@@ -3008,59 +3129,60 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					local i0 = i - 1
 					local e = buffer.readf64(src_entities, i0 * 8)
 					local key = ECS_ENTITY_T_LO(e)
+					local key_off = key * 4
 
 					local v1, v2, v3, v4, v5, v6, v7, v8
 					if kind1 == 1 then
-						local idx = if key > max1 then 0 else buffer.readu32(map1, key * 4)
+						local idx = if key > max1 then 0 else buffer.readu32(map1, key_off)
 						if idx == 0 then
 							continue
 						end
 						v1 = values1[idx]
 					end
 					if kind2 == 1 then
-						local idx = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+						local idx = if key > max2 then 0 else buffer.readu32(map2, key_off)
 						if idx == 0 then
 							continue
 						end
 						v2 = values2[idx]
 					end
 					if kind3 == 1 then
-						local idx = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+						local idx = if key > max3 then 0 else buffer.readu32(map3, key_off)
 						if idx == 0 then
 							continue
 						end
 						v3 = values3[idx]
 					end
 					if kind4 == 1 then
-						local idx = if key > max4 then 0 else buffer.readu32(map4, key * 4)
+						local idx = if key > max4 then 0 else buffer.readu32(map4, key_off)
 						if idx == 0 then
 							continue
 						end
 						v4 = values4[idx]
 					end
 					if kind5 == 1 then
-						local idx = if key > max5 then 0 else buffer.readu32(map5, key * 4)
+						local idx = if key > max5 then 0 else buffer.readu32(map5, key_off)
 						if idx == 0 then
 							continue
 						end
 						v5 = values5[idx]
 					end
 					if kind6 == 1 then
-						local idx = if key > max6 then 0 else buffer.readu32(map6, key * 4)
+						local idx = if key > max6 then 0 else buffer.readu32(map6, key_off)
 						if idx == 0 then
 							continue
 						end
 						v6 = values6[idx]
 					end
 					if kind7 == 1 then
-						local idx = if key > max7 then 0 else buffer.readu32(map7, key * 4)
+						local idx = if key > max7 then 0 else buffer.readu32(map7, key_off)
 						if idx == 0 then
 							continue
 						end
 						v7 = values7[idx]
 					end
 					if kind8 == 1 then
-						local idx = if key > max8 then 0 else buffer.readu32(map8, key * 4)
+						local idx = if key > max8 then 0 else buffer.readu32(map8, key_off)
 						if idx == 0 then
 							continue
 						end
@@ -3069,7 +3191,7 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					local ok = true
 					for j = 1, n_sp_probe do
 						local p = sp_pools[j]
-						local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key * 4)
+						local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key_off)
 						if idx == 0 then
 							ok = false
 							break
@@ -3081,12 +3203,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					end
 
 					if sc_map then
-						if key > sc_max or buffer.readu32(sc_map, key * 4) == 0 then
+						if key > sc_max or buffer.readu32(sc_map, key_off) == 0 then
 							continue
 						end
 					elseif check_pools then
 						for _, p in check_pools :: { pool } do
-							if key > p.map_max or buffer.readu32(p.map, key * 4) == 0 then
+							if key > p.map_max or buffer.readu32(p.map, key_off) == 0 then
 								ok = false
 								break
 							end
@@ -3097,12 +3219,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					end
 
 					if swo_map then
-						if key <= swo_max and buffer.readu32(swo_map, key * 4) ~= 0 then
+						if key <= swo_max and buffer.readu32(swo_map, key_off) ~= 0 then
 							continue
 						end
 					elseif without_pools then
 						for _, p in without_pools :: { pool } do
-							if key <= p.map_max and buffer.readu32(p.map, key * 4) ~= 0 then
+							if key <= p.map_max and buffer.readu32(p.map, key_off) ~= 0 then
 								ok = false
 								break
 							end
@@ -3240,11 +3362,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 				local i0 = i - 1
 				local e = buffer.readf64(src_entities, i0 * 8)
 				local key = ECS_ENTITY_T_LO(e)
+				local key_off = key * 4
 
 				local ok = true
 				for j = 1, n_other_ks do
 					local p = other_pools[j]
-					local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key * 4)
+					local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key_off)
 					if idx == 0 then
 						ok = false
 						break
@@ -3255,12 +3378,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					continue
 				end
 				if sc_map then
-					if key > sc_max or buffer.readu32(sc_map, key * 4) == 0 then
+					if key > sc_max or buffer.readu32(sc_map, key_off) == 0 then
 						continue
 					end
 				elseif check_pools then
 					for _, p in check_pools :: { pool } do
-						if key > p.map_max or buffer.readu32(p.map, key * 4) == 0 then
+						if key > p.map_max or buffer.readu32(p.map, key_off) == 0 then
 							ok = false
 							break
 						end
@@ -3270,12 +3393,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					end
 				end
 				if swo_map then
-					if key <= swo_max and buffer.readu32(swo_map, key * 4) ~= 0 then
+					if key <= swo_max and buffer.readu32(swo_map, key_off) ~= 0 then
 						continue
 					end
 				elseif without_pools then
 					for _, p in without_pools :: { pool } do
-						if key <= p.map_max and buffer.readu32(p.map, key * 4) ~= 0 then
+						if key <= p.map_max and buffer.readu32(p.map, key_off) ~= 0 then
 							ok = false
 							break
 						end
@@ -3470,16 +3593,17 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 						local j0 = j - 1
 						local e = buffer.readf64(src_entities, j0 * 8)
 						local key = ECS_ENTITY_T_LO(e)
+						local key_off = key * 4
 						local v2, v3
 						if map2 then
-							local idx = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+							local idx = if key > max2 then 0 else buffer.readu32(map2, key_off)
 							if idx == 0 then
 								continue
 							end
 							v2 = values2[idx]
 						end
 						if map3 then
-							local idx = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+							local idx = if key > max3 then 0 else buffer.readu32(map3, key_off)
 							if idx == 0 then
 								continue
 							end
@@ -3549,23 +3673,24 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					local j0 = j - 1
 					local e = buffer.readf64(src_entities, j0 * 8)
 					local key = ECS_ENTITY_T_LO(e)
+					local key_off = key * 4
 					local v2, v3, v4
 					if map2 then
-						local idx = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+						local idx = if key > max2 then 0 else buffer.readu32(map2, key_off)
 						if idx == 0 then
 							continue
 						end
 						v2 = values2[idx]
 					end
 					if map3 then
-						local idx = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+						local idx = if key > max3 then 0 else buffer.readu32(map3, key_off)
 						if idx == 0 then
 							continue
 						end
 						v3 = values3[idx]
 					end
 					if map4 then
-						local idx = if key > max4 then 0 else buffer.readu32(map4, key * 4)
+						local idx = if key > max4 then 0 else buffer.readu32(map4, key_off)
 						if idx == 0 then
 							continue
 						end
@@ -3715,51 +3840,52 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					local j0 = j - 1
 					local e = buffer.readf64(src_entities, j0 * 8)
 					local key = ECS_ENTITY_T_LO(e)
+					local key_off = key * 4
 					local v2, v3, v4, v5, v6, v7, v8
 					if kind2 == 1 then
-						local idx = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+						local idx = if key > max2 then 0 else buffer.readu32(map2, key_off)
 						if idx == 0 then
 							continue
 						end
 						v2 = values2[idx]
 					end
 					if kind3 == 1 then
-						local idx = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+						local idx = if key > max3 then 0 else buffer.readu32(map3, key_off)
 						if idx == 0 then
 							continue
 						end
 						v3 = values3[idx]
 					end
 					if kind4 == 1 then
-						local idx = if key > max4 then 0 else buffer.readu32(map4, key * 4)
+						local idx = if key > max4 then 0 else buffer.readu32(map4, key_off)
 						if idx == 0 then
 							continue
 						end
 						v4 = values4[idx]
 					end
 					if kind5 == 1 then
-						local idx = if key > max5 then 0 else buffer.readu32(map5, key * 4)
+						local idx = if key > max5 then 0 else buffer.readu32(map5, key_off)
 						if idx == 0 then
 							continue
 						end
 						v5 = values5[idx]
 					end
 					if kind6 == 1 then
-						local idx = if key > max6 then 0 else buffer.readu32(map6, key * 4)
+						local idx = if key > max6 then 0 else buffer.readu32(map6, key_off)
 						if idx == 0 then
 							continue
 						end
 						v6 = values6[idx]
 					end
 					if kind7 == 1 then
-						local idx = if key > max7 then 0 else buffer.readu32(map7, key * 4)
+						local idx = if key > max7 then 0 else buffer.readu32(map7, key_off)
 						if idx == 0 then
 							continue
 						end
 						v7 = values7[idx]
 					end
 					if kind8 == 1 then
-						local idx = if key > max8 then 0 else buffer.readu32(map8, key * 4)
+						local idx = if key > max8 then 0 else buffer.readu32(map8, key_off)
 						if idx == 0 then
 							continue
 						end
@@ -3768,7 +3894,7 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					local ok = true
 					for x = 1, n_sp_probe do
 						local p = sp_pools[x]
-						local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key * 4)
+						local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key_off)
 						if idx == 0 then
 							ok = false
 							break
@@ -3781,12 +3907,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					end
 
 					if sc_map then
-						if key > sc_max or buffer.readu32(sc_map, key * 4) == 0 then
+						if key > sc_max or buffer.readu32(sc_map, key_off) == 0 then
 							continue
 						end
 					elseif check_pools then
 						for _, p in check_pools :: { pool } do
-							if key > p.map_max or buffer.readu32(p.map, key * 4) == 0 then
+							if key > p.map_max or buffer.readu32(p.map, key_off) == 0 then
 								ok = false
 								break
 							end
@@ -3797,12 +3923,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					end
 
 					if swo_map then
-						if key <= swo_max and buffer.readu32(swo_map, key * 4) ~= 0 then
+						if key <= swo_max and buffer.readu32(swo_map, key_off) ~= 0 then
 							continue
 						end
 					elseif without_pools then
 						for _, p in without_pools :: { pool } do
-							if key <= p.map_max and buffer.readu32(p.map, key * 4) ~= 0 then
+							if key <= p.map_max and buffer.readu32(p.map, key_off) ~= 0 then
 								ok = false
 								break
 							end
@@ -4009,10 +4135,11 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 				local j0 = j - 1
 				local e = buffer.readf64(src_entities, j0 * 8)
 				local key = ECS_ENTITY_T_LO(e)
+				local key_off = key * 4
 				local ok = true
 				for x = 1, n_other_ks do
 					local p = other_pools[x]
-					local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key * 4)
+					local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key_off)
 					if idx == 0 then
 						ok = false
 						break
@@ -4024,12 +4151,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					continue
 				end
 				if sc_map then
-					if key > sc_max or buffer.readu32(sc_map, key * 4) == 0 then
+					if key > sc_max or buffer.readu32(sc_map, key_off) == 0 then
 						continue
 					end
 				elseif check_pools then
 					for _, p in check_pools :: { pool } do
-						if key > p.map_max or buffer.readu32(p.map, key * 4) == 0 then
+						if key > p.map_max or buffer.readu32(p.map, key_off) == 0 then
 							ok = false
 							break
 						end
@@ -4040,12 +4167,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 				end
 
 				if swo_map then
-					if key <= swo_max and buffer.readu32(swo_map, key * 4) ~= 0 then
+					if key <= swo_max and buffer.readu32(swo_map, key_off) ~= 0 then
 						continue
 					end
 				elseif without_pools then
 					for _, p in without_pools :: { pool } do
-						if key <= p.map_max and buffer.readu32(p.map, key * 4) ~= 0 then
+						if key <= p.map_max and buffer.readu32(p.map, key_off) ~= 0 then
 							ok = false
 							break
 						end
@@ -4213,9 +4340,10 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					for row = i, 1, -1 do
 						local e = entities[row]
 						local key = ECS_ENTITY_T_LO(e)
+						local key_off = key * 4
 						local v2, v3
 						if map2 then
-							local idx = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+							local idx = if key > max2 then 0 else buffer.readu32(map2, key_off)
 							if idx == 0 then
 								continue
 							end
@@ -4224,7 +4352,7 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 							v2 = col2[row]
 						end
 						if map3 then
-							local idx = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+							local idx = if key > max3 then 0 else buffer.readu32(map3, key_off)
 							if idx == 0 then
 								continue
 							end
@@ -4280,9 +4408,10 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 				for row = i, 1, -1 do
 					local e = entities[row]
 					local key = ECS_ENTITY_T_LO(e)
+					local key_off = key * 4
 					local v2, v3, v4
 					if map2 then
-						local idx = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+						local idx = if key > max2 then 0 else buffer.readu32(map2, key_off)
 						if idx == 0 then
 							continue
 						end
@@ -4291,7 +4420,7 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 						v2 = col2[row]
 					end
 					if map3 then
-						local idx = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+						local idx = if key > max3 then 0 else buffer.readu32(map3, key_off)
 						if idx == 0 then
 							continue
 						end
@@ -4300,7 +4429,7 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 						v3 = col3[row]
 					end
 					if map4 then
-						local idx = if key > max4 then 0 else buffer.readu32(map4, key * 4)
+						local idx = if key > max4 then 0 else buffer.readu32(map4, key_off)
 						if idx == 0 then
 							continue
 						end
@@ -4508,58 +4637,59 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 				for row = i, 1, -1 do
 					local e = entities[row]
 					local key = ECS_ENTITY_T_LO(e)
+					local key_off = key * 4
 					local v1, v2, v3, v4, v5, v6, v7, v8
 					if kind1 == 1 then
-						local idx = if key > max1 then 0 else buffer.readu32(map1, key * 4)
+						local idx = if key > max1 then 0 else buffer.readu32(map1, key_off)
 						if idx == 0 then
 							continue
 						end
 						v1 = values1[idx]
 					end
 					if kind2 == 1 then
-						local idx = if key > max2 then 0 else buffer.readu32(map2, key * 4)
+						local idx = if key > max2 then 0 else buffer.readu32(map2, key_off)
 						if idx == 0 then
 							continue
 						end
 						v2 = values2[idx]
 					end
 					if kind3 == 1 then
-						local idx = if key > max3 then 0 else buffer.readu32(map3, key * 4)
+						local idx = if key > max3 then 0 else buffer.readu32(map3, key_off)
 						if idx == 0 then
 							continue
 						end
 						v3 = values3[idx]
 					end
 					if kind4 == 1 then
-						local idx = if key > max4 then 0 else buffer.readu32(map4, key * 4)
+						local idx = if key > max4 then 0 else buffer.readu32(map4, key_off)
 						if idx == 0 then
 							continue
 						end
 						v4 = values4[idx]
 					end
 					if kind5 == 1 then
-						local idx = if key > max5 then 0 else buffer.readu32(map5, key * 4)
+						local idx = if key > max5 then 0 else buffer.readu32(map5, key_off)
 						if idx == 0 then
 							continue
 						end
 						v5 = values5[idx]
 					end
 					if kind6 == 1 then
-						local idx = if key > max6 then 0 else buffer.readu32(map6, key * 4)
+						local idx = if key > max6 then 0 else buffer.readu32(map6, key_off)
 						if idx == 0 then
 							continue
 						end
 						v6 = values6[idx]
 					end
 					if kind7 == 1 then
-						local idx = if key > max7 then 0 else buffer.readu32(map7, key * 4)
+						local idx = if key > max7 then 0 else buffer.readu32(map7, key_off)
 						if idx == 0 then
 							continue
 						end
 						v7 = values7[idx]
 					end
 					if kind8 == 1 then
-						local idx = if key > max8 then 0 else buffer.readu32(map8, key * 4)
+						local idx = if key > max8 then 0 else buffer.readu32(map8, key_off)
 						if idx == 0 then
 							continue
 						end
@@ -4568,7 +4698,7 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					local ok = true
 					for x = 1, n_sp_probe do
 						local p = sp_pools[x]
-						local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key * 4)
+						local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key_off)
 						if idx == 0 then
 							ok = false
 							break
@@ -4579,12 +4709,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 						continue
 					end
 					if sc_map then
-						if key > sc_max or buffer.readu32(sc_map, key * 4) == 0 then
+						if key > sc_max or buffer.readu32(sc_map, key_off) == 0 then
 							continue
 						end
 					elseif check_pools then
 						for _, p in check_pools :: { pool } do
-							if key > p.map_max or buffer.readu32(p.map, key * 4) == 0 then
+							if key > p.map_max or buffer.readu32(p.map, key_off) == 0 then
 								ok = false
 								break
 							end
@@ -4594,12 +4724,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 						end
 					end
 					if swo_map then
-						if key <= swo_max and buffer.readu32(swo_map, key * 4) ~= 0 then
+						if key <= swo_max and buffer.readu32(swo_map, key_off) ~= 0 then
 							continue
 						end
 					elseif without_pools then
 						for _, p in without_pools :: { pool } do
-							if key <= p.map_max and buffer.readu32(p.map, key * 4) ~= 0 then
+							if key <= p.map_max and buffer.readu32(p.map, key_off) ~= 0 then
 								ok = false
 								break
 							end
@@ -4744,10 +4874,11 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 			for row = i, 1, -1 do
 				local e = entities[row]
 				local key = ECS_ENTITY_T_LO(e)
+				local key_off = key * 4
 				local ok = true
 				for x = 1, n_df_ks do
 					local p = df_pools[x]
-					local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key * 4)
+					local idx = if key > p.map_max then 0 else buffer.readu32(p.map, key_off)
 					if idx == 0 then
 						ok = false
 						break
@@ -4758,12 +4889,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					continue
 				end
 				if sc_map then
-					if key > sc_max or buffer.readu32(sc_map, key * 4) == 0 then
+					if key > sc_max or buffer.readu32(sc_map, key_off) == 0 then
 						continue
 					end
 				elseif check_pools then
 					for _, p in check_pools :: { pool } do
-						if key > p.map_max or buffer.readu32(p.map, key * 4) == 0 then
+						if key > p.map_max or buffer.readu32(p.map, key_off) == 0 then
 							ok = false
 							break
 						end
@@ -4773,12 +4904,12 @@ local function query_iter_df_init(query: query): () -> (i53, ...any)
 					end
 				end
 				if swo_map then
-					if key <= swo_max and buffer.readu32(swo_map, key * 4) ~= 0 then
+					if key <= swo_max and buffer.readu32(swo_map, key_off) ~= 0 then
 						continue
 					end
 				elseif without_pools then
 					for _, p in without_pools :: { pool } do
-						if key <= p.map_max and buffer.readu32(p.map, key * 4) ~= 0 then
+						if key <= p.map_max and buffer.readu32(p.map, key_off) ~= 0 then
 							ok = false
 							break
 						end
@@ -4836,49 +4967,64 @@ end
 local function query_iter_init(query: QueryInner): () -> (number, ...any)
 	local world_query_iter_next
 
-	local compatible_archetypes_u = query_archetypes(query::any) :: { Archetype }
+	local compatible_archetypes_u = query_archetypes(query::any) :: { archetype }
 	if query.df then
 		return query_iter_df_init(query :: any) :: any
 	end
 	local last_archetype_u = 1
-	local archetype_u = compatible_archetypes_u[1]
+	local archetype_u: archetype? = compatible_archetypes_u[1]
 	if not archetype_u then
 		return NOOP :: () -> (number, ...any)
 	end
+	while archetype_u and archetype_u.count == 0 do
+		last_archetype_u += 1
+		archetype_u = compatible_archetypes_u[last_archetype_u]
+	end
+	if not archetype_u then
+		return NOOP :: () -> (number, ...any)
+	end
+
 	local entities_u = archetype_u.entities
-	local i_u = #entities_u
+	local i_u = archetype_u.count
 	local columns_map_u = archetype_u.columns_map
 
 	local ids_u = query.ids
 
-	local id0, id1, id2, id3, id4, id5, id6, id7, id8 = unpack(ids_u :: { Component })
+	local id0, id1, id2, id3, id4, id5, id6, id7, id8 = unpack(ids_u :: { i53 })
 	local col0_u: Column, col1_u: Column, col2_u: Column, col3_u: Column
 	local col4_u: Column, col5_u: Column, col6_u: Column, col7_u: Column
 
 	if not id0 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				i_u = row - 1
+				return e
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1]
+				end
 				entities_u = entities
+				i_u = n - 1
+				return entities[n]
 			end
-			i_u -= 1
-			return e
 		end
 		query.next = world_query_iter_next
 		return world_query_iter_next
@@ -4930,413 +5076,336 @@ local function query_iter_init(query: QueryInner): () -> (number, ...any)
 
 	if not id1 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0 = col0_u
+				i_u = row - 1
+				return e, c0[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local col0 = archetype.columns_map[id0]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
+				i_u = n - 1
 				col0_u = col0
+				return entities[n], col0[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row]
 		end
 	elseif not id2 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-
-			while e == nil do
-				last_archetype_u += 1
-			local compatible_archetypes = compatible_archetypes_u
-			local archetype = compatible_archetypes[last_archetype_u]
-			archetype_u = archetype
-
-			if not archetype then
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1 = col0_u, col1_u
+				i_u = row - 1
+				return e, c0[row], c1[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
+				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1 = cm[id0], cm[id1]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col0_u = col0
-				col1_u = col1
+				i_u = n - 1
+				col0_u, col1_u = col0, col1
+				return entities[n], col0[n], col1[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row]
 		end
 	elseif not id3 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2 = col0_u, col1_u, col2_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2 = cm[id0], cm[id1], cm[id2]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
+				i_u = n - 1
+				col0_u, col1_u, col2_u = col0, col1, col2
+				return entities[n], col0[n], col1[n], col2[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row]
 		end
 	elseif not id4 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3 = col0_u, col1_u, col2_u, col3_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3 = cm[id0], cm[id1], cm[id2], cm[id3]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u = col0, col1, col2, col3
+				return entities[n], col0[n], col1[n], col2[n], col3[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row]
 		end
 	elseif not id5 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3, c4 = col0_u, col1_u, col2_u, col3_u, col4_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row], c4[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1], col4[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u = col0, col1, col2, col3, col4
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row]
 		end
 	elseif not id6 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-			local col5 = col5_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3, c4, c5 = col0_u, col1_u, col2_u, col3_u, col4_u, col5_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row], c4[row], c5[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4, col5 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4], cm[id5]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1], col4[1], col5[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col5 = columns_map[id5]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
-				col5_u = col5
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u, col5_u = col0, col1, col2, col3, col4, col5
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n], col5[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row], col5[row]
 		end
 	elseif not id7 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-			local col5 = col5_u
-			local col6 = col6_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3, c4, c5, c6 = col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row], c4[row], c5[row], c6[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4, col5, col6 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4], cm[id5], cm[id6]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1], col4[1], col5[1], col6[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col5 = columns_map[id5]
-				col6 = columns_map[id6]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
-				col5_u = col5
-				col6_u = col6
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u = col0, col1, col2, col3, col4, col5, col6
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n], col5[n], col6[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row], col5[row], col6[row]
 		end
 	elseif not id8 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-			local col5 = col5_u
-			local col6 = col6_u
-			local col7 = col7_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3, c4, c5, c6, c7 = col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u, col7_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row], c4[row], c5[row], c6[row], c7[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4, col5, col6, col7 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4], cm[id5], cm[id6], cm[id7]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1], col4[1], col5[1], col6[1], col7[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col5 = columns_map[id5]
-				col6 = columns_map[id6]
-				col7 = columns_map[id7]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
-				col5_u = col5
-				col6_u = col6
-				col7_u = col7
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u, col7_u = col0, col1, col2, col3, col4, col5, col6, col7
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n], col5[n], col6[n], col7[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row], col5[row], col6[row], col7[row]
 		end
 	else
-		local output = {}
 		local ids_len = #ids_u
+		local extra_len = ids_len - 8
+		local extra_cols_u = table.create(extra_len) :: { Column }
+		for k = 1, extra_len do
+			extra_cols_u[k] = columns_map_u[ids_u[k + 8] :: any]
+		end
+		local output = table.create(extra_len)
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-			local col5 = col5_u
-			local col6 = col6_u
-			local col7 = col7_u
-			local ids = ids_u
-			local columns_map = columns_map_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				i_u = row - 1
+				for k = 1, extra_len do
+					output[k] = extra_cols_u[k][row]
+				end
+				return e, col0_u[row], col1_u[row], col2_u[row], col3_u[row], col4_u[row], col5_u[row], col6_u[row], col7_u[row], unpack(output, 1, extra_len)
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4, col5, col6, col7 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4], cm[id5], cm[id6], cm[id7]
+				for k = 1, extra_len do
+					local ec = cm[ids_u[k + 8] :: any]
+					extra_cols_u[k] = ec
+					output[k] = ec[n]
+				end
+				last_archetype_u = idx
 				entities_u = entities
-				columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col5 = columns_map[id5]
-				col6 = columns_map[id6]
-				col7 = columns_map[id7]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
-				col5_u = col5
-				col6_u = col6
-				col7_u = col7
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u, col7_u = col0, col1, col2, col3, col4, col5, col6, col7
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n], col5[n], col6[n], col7[n], unpack(output, 1, extra_len)
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			for i = 9, ids_len do
-				output[i - 8] = columns_map[ids[i]::any][row]
-			end
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row], col5[row], col6[row], col7[row], unpack(output)
 		end
 	end
 
@@ -5541,19 +5610,10 @@ local function query_cached(query: query)
 
 	local compatible_archetypes_u = archetypes :: { archetype }
 	local last_archetype_u = 1
-	local archetype_u = compatible_archetypes_u[1]
-	local entities_u: { i53 }
-	local i_u: number
-	local columns_map_u: { [i53]: Column }
-	if not archetype_u then
-		entities_u = {}
-		i_u = 0
-		columns_map_u = {}
-	else
-		entities_u = archetype_u.entities
-		i_u = #entities_u
-		columns_map_u = archetype_u.columns_map
-	end
+	local entities_u: { i53 } = NULL_ARRAY :: any
+	local i_u = 0
+	local extra_len = if id8 then #ids_u - 8 else 0
+	local extra_cols_u = if extra_len > 0 then table.create(extra_len) :: { Column } else NULL_ARRAY :: any
 
 	-- One observer per event is enough since archetype events fire for every component of the archetype.
 	local observable = world.observable
@@ -5604,60 +5664,68 @@ local function query_cached(query: query)
 	table.insert(query_cache_on_delete, observer_for_delete)
 
 	local function cached_query_iter()
-		last_archetype_u = 1
 		local compatible_archetypes = compatible_archetypes_u
-		archetype_u = compatible_archetypes[last_archetype_u]
-		if not archetype_u then
+		local idx = 1
+		local arch = compatible_archetypes[1]
+		while arch and arch.count == 0 do
+			idx += 1
+			arch = compatible_archetypes[idx]
+		end
+		if not arch then
 			return NOOP
 		end
-		entities_u = archetype_u.entities
-		i_u = #entities_u
-		columns_map_u = archetype_u.columns_map
+		last_archetype_u = idx
+		entities_u = arch.entities
+		i_u = arch.count
+		local cm = arch.columns_map
 		if not id0 then
 		elseif not id1 then
-			col0_u = columns_map_u[id0]
+			col0_u = cm[id0]
 		elseif not id2 then
-			col0_u = columns_map_u[id0]
-			col1_u = columns_map_u[id1]
+			col0_u = cm[id0]
+			col1_u = cm[id1]
 		elseif not id3 then
-			col0_u = columns_map_u[id0]
-			col1_u = columns_map_u[id1]
-			col2_u = columns_map_u[id2]
+			col0_u = cm[id0]
+			col1_u = cm[id1]
+			col2_u = cm[id2]
 		elseif not id4 then
-			col0_u = columns_map_u[id0]
-			col1_u = columns_map_u[id1]
-			col2_u = columns_map_u[id2]
-			col3_u = columns_map_u[id3]
+			col0_u = cm[id0]
+			col1_u = cm[id1]
+			col2_u = cm[id2]
+			col3_u = cm[id3]
 		elseif not id5 then
-			col0_u = columns_map_u[id0]
-			col1_u = columns_map_u[id1]
-			col2_u = columns_map_u[id2]
-			col3_u = columns_map_u[id3]
-			col4_u = columns_map_u[id4]
+			col0_u = cm[id0]
+			col1_u = cm[id1]
+			col2_u = cm[id2]
+			col3_u = cm[id3]
+			col4_u = cm[id4]
 		elseif not id6 then
-			col0_u = columns_map_u[id0]
-			col1_u = columns_map_u[id1]
-			col2_u = columns_map_u[id2]
-			col3_u = columns_map_u[id3]
-			col4_u = columns_map_u[id4]
-			col5_u = columns_map_u[id5]
+			col0_u = cm[id0]
+			col1_u = cm[id1]
+			col2_u = cm[id2]
+			col3_u = cm[id3]
+			col4_u = cm[id4]
+			col5_u = cm[id5]
 		elseif not id7 then
-			col0_u = columns_map_u[id0]
-			col1_u = columns_map_u[id1]
-			col2_u = columns_map_u[id2]
-			col3_u = columns_map_u[id3]
-			col4_u = columns_map_u[id4]
-			col5_u = columns_map_u[id5]
-			col6_u = columns_map_u[id6]
+			col0_u = cm[id0]
+			col1_u = cm[id1]
+			col2_u = cm[id2]
+			col3_u = cm[id3]
+			col4_u = cm[id4]
+			col5_u = cm[id5]
+			col6_u = cm[id6]
 		else
-			col0_u = columns_map_u[id0]
-			col1_u = columns_map_u[id1]
-			col2_u = columns_map_u[id2]
-			col3_u = columns_map_u[id3]
-			col4_u = columns_map_u[id4]
-			col5_u = columns_map_u[id5]
-			col6_u = columns_map_u[id6]
-			col7_u = columns_map_u[id7]
+			col0_u = cm[id0]
+			col1_u = cm[id1]
+			col2_u = cm[id2]
+			col3_u = cm[id3]
+			col4_u = cm[id4]
+			col5_u = cm[id5]
+			col6_u = cm[id6]
+			col7_u = cm[id7]
+			for k = 1, extra_len do
+				extra_cols_u[k] = cm[ids_u[k + 8] :: any]
+			end
 		end
 
 		return world_query_iter_next
@@ -5665,438 +5733,362 @@ local function query_cached(query: query)
 
 	if not id0 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				i_u = row - 1
+				return e
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1]
+				end
 				entities_u = entities
+				i_u = n - 1
+				return entities[n]
 			end
-			i_u -= 1
-			return e
 		end
 	elseif not id1 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0 = col0_u
+				i_u = row - 1
+				return e, c0[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local col0 = archetype.columns_map[id0]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
+				i_u = n - 1
 				col0_u = col0
+				return entities[n], col0[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row]
 		end
 	elseif not id2 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1 = col0_u, col1_u
+				i_u = row - 1
+				return e, c0[row], c1[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1 = cm[id0], cm[id1]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col0_u = col0
-				col1_u = col1
+				i_u = n - 1
+				col0_u, col1_u = col0, col1
+				return entities[n], col0[n], col1[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row]
 		end
 	elseif not id3 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2 = col0_u, col1_u, col2_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2 = cm[id0], cm[id1], cm[id2]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
+				i_u = n - 1
+				col0_u, col1_u, col2_u = col0, col1, col2
+				return entities[n], col0[n], col1[n], col2[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row]
 		end
 	elseif not id4 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3 = col0_u, col1_u, col2_u, col3_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3 = cm[id0], cm[id1], cm[id2], cm[id3]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u = col0, col1, col2, col3
+				return entities[n], col0[n], col1[n], col2[n], col3[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row]
 		end
 	elseif not id5 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3, c4 = col0_u, col1_u, col2_u, col3_u, col4_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row], c4[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1], col4[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u = col0, col1, col2, col3, col4
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row]
 		end
 	elseif not id6 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-			local col5 = col5_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3, c4, c5 = col0_u, col1_u, col2_u, col3_u, col4_u, col5_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row], c4[row], c5[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4, col5 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4], cm[id5]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1], col4[1], col5[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col5 = columns_map[id5]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
-				col5_u = col5
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u, col5_u = col0, col1, col2, col3, col4, col5
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n], col5[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row], col5[row]
 		end
 	elseif not id7 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-			local col5 = col5_u
-			local col6 = col6_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3, c4, c5, c6 = col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row], c4[row], c5[row], c6[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4, col5, col6 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4], cm[id5], cm[id6]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1], col4[1], col5[1], col6[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col5 = columns_map[id5]
-				col6 = columns_map[id6]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
-				col5_u = col5
-				col6_u = col6
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u = col0, col1, col2, col3, col4, col5, col6
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n], col5[n], col6[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row], col5[row], col6[row]
 		end
 	elseif not id8 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-			local col5 = col5_u
-			local col6 = col6_u
-			local col7 = col7_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3, c4, c5, c6, c7 = col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u, col7_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row], c4[row], c5[row], c6[row], c7[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4, col5, col6, col7 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4], cm[id5], cm[id6], cm[id7]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1], col4[1], col5[1], col6[1], col7[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col5 = columns_map[id5]
-				col6 = columns_map[id6]
-				col7 = columns_map[id7]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
-				col5_u = col5
-				col6_u = col6
-				col7_u = col7
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u, col7_u = col0, col1, col2, col3, col4, col5, col6, col7
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n], col5[n], col6[n], col7[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row], col5[row], col6[row], col7[row]
 		end
 	else
-		local output = {}
-		local ids_len = #ids_u
+		local output = table.create(extra_len)
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-			local col5 = col5_u
-			local col6 = col6_u
-			local col7 = col7_u
-			local ids = ids_u
-			local columns_map = columns_map_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				i_u = row - 1
+				for k = 1, extra_len do
+					output[k] = extra_cols_u[k][row]
+				end
+				return e, col0_u[row], col1_u[row], col2_u[row], col3_u[row], col4_u[row], col5_u[row], col6_u[row], col7_u[row], unpack(output, 1, extra_len)
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4, col5, col6, col7 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4], cm[id5], cm[id6], cm[id7]
+				for k = 1, extra_len do
+					local ec = cm[ids_u[k + 8] :: any]
+					extra_cols_u[k] = ec
+					output[k] = ec[n]
+				end
+				last_archetype_u = idx
 				entities_u = entities
-				columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col5 = columns_map[id5]
-				col6 = columns_map[id6]
-				col7 = columns_map[id7]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
-				col5_u = col5
-				col6_u = col6
-				col7_u = col7
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u, col7_u = col0, col1, col2, col3, col4, col5, col6, col7
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n], col5[n], col6[n], col7[n], unpack(output, 1, extra_len)
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			for i = 9, ids_len do
-				output[i - 8] = columns_map[ids[i]::any][row]
-			end
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row], col5[row], col6[row], col7[row], unpack(output)
 		end
 	end
 
@@ -6233,22 +6225,35 @@ local function world_each(world: world, id: i53): () -> i53
 	end
 
 	local entities = archetype.entities
-	local row = #entities
+	local row = archetype.count
 
 	return function()
-		local entity = entities[row]
-		while not entity do
+		local r = row
+		local entity = entities[r]
+		if entity then
+			row = r - 1
+			return entity
+		end
+		while true do
 			archetype_id = next(records, archetype_id) :: number
 			if not archetype_id then
+				row = 0
 				return nil :: any
 			end
 			archetype = archetypes[archetype_id]
-			entities = archetype.entities
-			row = #entities
-			entity = entities[row]
+			local n = archetype.count
+			if n == 0 then
+				continue
+			end
+			local ents = archetype.entities
+			if n == 1 then
+				row = 0
+				return ents[1]
+			end
+			entities = ents
+			row = n - 1
+			return ents[n]
 		end
-		row -= 1
-		return entity
 	end
 end
 
@@ -6301,7 +6306,7 @@ local function ecs_bulk_insert(world: world, entity: i53, ids: { i53 }, values: 
 		if dst == nil then
 			local cr: number?
 			if ECS_IS_PAIR(id) then
-				local idr_wc = component_index[ECS_PAIR(ECS_PAIR_FIRST(id), EcsWildcard)]
+				local idr_wc = world.wildcard_records[ECS_PAIR_FIRST(id)]
 				if idr_wc and bit32.btest(idr_wc.flags, ECS_ID_IS_EXCLUSIVE) then
 					cr = idr_wc.records[to.id]
 				end
@@ -6328,7 +6333,7 @@ local function ecs_bulk_insert(world: world, entity: i53, ids: { i53 }, values: 
 		end
 
 		if #dst.types == #to.types then
-			local prev = to.types[component_index[ECS_PAIR(ECS_PAIR_FIRST(id), EcsWildcard)].records[to.id]]
+			local prev = to.types[world.wildcard_records[ECS_PAIR_FIRST(id)].records[to.id]]
 			if from.owned_columns_map[prev] then
 				if not replaced then
 					replaced = { prev }
@@ -6373,21 +6378,24 @@ local function ecs_bulk_insert(world: world, entity: i53, ids: { i53 }, values: 
 		end
 	end
 
-	for i, id in ids do
-		if not to_map[id] then
-			continue
-		end
-
-		local idr = component_index[id]
-		if from_map[id] then
-			local on_change = idr.on_change
-			if on_change then
-				on_change(entity, id, values[i], from)
+	local to_hooks = to.hook_flags
+	if to_hooks ~= 0 and bit32.btest(to_hooks, ECS_HOOK_ON_ADD + ECS_HOOK_ON_CHANGE) then
+		for i, id in ids do
+			if not to_map[id] then
+				continue
 			end
-		else
-			local on_add = idr.on_add
-			if on_add then
-				on_add(entity, id, values[i], from)
+
+			local idr = component_index[id]
+			if from_map[id] then
+				local on_change = idr.on_change
+				if on_change then
+					on_change(entity, id, values[i], from)
+				end
+			else
+				local on_add = idr.on_add
+				if on_add then
+					on_add(entity, id, values[i], from)
+				end
 			end
 		end
 	end
@@ -6409,6 +6417,8 @@ local function ecs_bulk_remove(world: world, entity: i53, ids: { i53 })
 	local dst_types = table.clone(from.types) :: { i53 }
 
 	local df = r.df
+	local from_hooks = from.hook_flags
+	local check_on_remove = from_hooks ~= 0 and bit32.btest(from_hooks, ECS_HOOK_ON_REMOVE)
 
 	for i, id in ids do
 		if not columns_map[id] then
@@ -6426,13 +6436,13 @@ local function ecs_bulk_remove(world: world, entity: i53, ids: { i53 })
 			continue
 		end
 
-		local idr = component_index[id]
-
-		local on_remove = idr.on_remove
-		if on_remove then
-			on_remove(entity, id)
-			if from ~= r.archetype then
-				error(ON_REMOVE_STRUCTURAL_WARN)
+		if check_on_remove then
+			local on_remove = component_index[id].on_remove
+			if on_remove then
+				on_remove(entity, id)
+				if from ~= r.archetype then
+					error(ON_REMOVE_STRUCTURAL_WARN)
+				end
 			end
 		end
 		table.remove(dst_types, at)
@@ -6465,6 +6475,7 @@ local function world_new(DEBUG: boolean?)
 	}
 
 	local component_index = table.create(EcsRest) :: Map<i53, componentrecord>
+	local wildcard_records = {} :: { [number]: componentrecord }
 
 	local archetype_index = {} :: { [string]: archetype }
 	local archetypes = {} :: Map<i53, archetype>
@@ -6488,6 +6499,7 @@ local function world_new(DEBUG: boolean?)
 		exclusive_back_edges = exclusive_back_edges,
 
 		component_index = component_index,
+		wildcard_records = wildcard_records,
 		entity_index = entity_index,
 		ROOT_ARCHETYPE = nil :: any,
 
@@ -6514,52 +6526,6 @@ local function world_new(DEBUG: boolean?)
 		return r
 	end
 
-	local function inner_archetype_move(entity: i53, to: archetype, dst_row: i24, from: archetype, src_row: i24)
-		local src_columns = from.columns
-		local dst_entities = to.entities
-		local src_entities = from.entities
-
-		local last = #src_entities
-		local id_types = from.types
-		local columns_map = to.owned_columns_map
-
-		if src_row ~= last then
-			for i, column in src_columns do
-				if column == NULL_ARRAY then
-					continue
-				end
-				local dst_column = columns_map[id_types[i]]
-
-				if dst_column then
-					dst_column[dst_row] = column[src_row]
-				end
-
-				column[src_row] = column[last]
-				column[last] = nil
-			end
-
-			local e2 = src_entities[last]
-			src_entities[src_row] = e2
-
-			local record2 = eindex_sparse_array[ECS_ENTITY_T_LO(e2)]
-			record2.row = src_row
-		else
-			for i, column in src_columns do
-				if column == NULL_ARRAY then
-					continue
-				end
-				local dst_column = columns_map[id_types[i]]
-				if dst_column then
-					dst_column[dst_row] = column[src_row]
-				end
-
-				column[last] = nil
-			end
-		end
-		src_entities[last] = nil :: any
-		dst_entities[dst_row] = entity
-	end
-
 	local function inner_entity_move(entity: i53, record: record, to: archetype)
 		local sourceRow = record.row
 		local from = record.archetype
@@ -6573,7 +6539,7 @@ local function world_new(DEBUG: boolean?)
 		end
 
 		local dst_row = archetype_append(entity, to)
-		inner_archetype_move(entity, to, dst_row, from, sourceRow)
+		archetype_move(entity_index, to, dst_row, from, sourceRow)
 		record.archetype = to
 		record.row = dst_row
 	end
@@ -6621,21 +6587,19 @@ local function world_new(DEBUG: boolean?)
 		local src = record.archetype
 		local column = src.owned_columns_map[id]
 		if column then
-			local idr = component_index[id]
 			column[record.row] = data
 
-			local on_change = idr.on_change
-			if on_change then
-				on_change(entity, id, data, src)
+			local hook_flags = src.hook_flags
+			if hook_flags ~= 0 and bit32.btest(hook_flags, ECS_HOOK_ON_CHANGE) then
+				local on_change = component_index[id].on_change
+				if on_change then
+					on_change(entity, id, data, src)
+				end
 			end
 		else
 			local to: archetype
-			local idr: componentrecord
+			local idr: componentrecord?
 			if ECS_IS_PAIR(id) then
-				local first = ECS_PAIR_FIRST(id)
-				local wc = ECS_PAIR(first, EcsWildcard)
-				idr = component_index[wc]
-
 				local edge = archetype_edges[src.id]
 				to = edge[id]
 				if to == nil then
@@ -6644,6 +6608,8 @@ local function world_new(DEBUG: boolean?)
 						dont_fragment_insert(world, record, entity, id, idr_df, data, true)
 						return
 					end
+					local first = ECS_PAIR_FIRST(id)
+					idr = wildcard_records[first]
 					if idr and (bit32.btest(idr.flags, ECS_ID_IS_EXCLUSIVE) == true) then
 						local cr = idr.records[src.id]
 						if cr then
@@ -6663,13 +6629,14 @@ local function world_new(DEBUG: boolean?)
 					if not to then
 						to = find_archetype_with(world, id, src)
 						if not idr then
-							idr = component_index[wc]
+							idr = wildcard_records[first]
 						end
 						edge[id] = to
 						archetype_edges[(to :: Archetype).id][id] = src
 					end
-				else
-					if bit32.btest(idr.flags, ECS_ID_IS_EXCLUSIVE) then
+				elseif src.hook_flags ~= 0 and bit32.btest(src.hook_flags, ECS_HOOK_ON_REMOVE) then
+					idr = wildcard_records[ECS_PAIR_FIRST(id)]
+					if idr and bit32.btest(idr.flags, ECS_ID_IS_EXCLUSIVE) then
 						local on_remove = idr.on_remove
 						if on_remove then
 							local cr = idr.records[src.id]
@@ -6684,11 +6651,12 @@ local function world_new(DEBUG: boolean?)
 					end
 				end
 			else
-				idr = component_index[id] or id_record_ensure(world, id)
-				if idr.sparse then
-					dont_fragment_insert(world, record, entity, id, idr, data, true)
+				local rec = component_index[id] or id_record_ensure(world, id)
+				if rec.sparse then
+					dont_fragment_insert(world, record, entity, id, rec, data, true)
 					return
 				end
+				idr = rec
 				local edges = archetype_edges
 				local edge = edges[src.id]
 
@@ -6711,9 +6679,12 @@ local function world_new(DEBUG: boolean?)
 			column = to.columns_map[id]
 			column[record.row] = data
 
-			local on_add = idr.on_add
-			if on_add then
-				on_add(entity, id, data, src)
+			local to_hooks = to.hook_flags
+		if to_hooks ~= 0 and bit32.btest(to_hooks, ECS_HOOK_ON_ADD) then
+				local on_add = (if idr then idr else component_index[id]).on_add
+				if on_add then
+					on_add(entity, id, data, src)
+				end
 			end
 		end
 	end
@@ -6729,13 +6700,9 @@ local function world_new(DEBUG: boolean?)
 			return
 		end
 		local to: archetype
-		local idr: componentrecord
+		local idr: componentrecord?
 
 		if ECS_IS_PAIR(id) then
-			local first = ECS_PAIR_FIRST(id)
-			local wc = ECS_PAIR(first, EcsWildcard)
-			idr = component_index[wc]
-
 			local edge = archetype_edges[src.id]
 			to = edge[id]
 			if to == nil then
@@ -6744,6 +6711,8 @@ local function world_new(DEBUG: boolean?)
 					dont_fragment_insert(world, record, entity, id, idr_df, nil, false)
 					return
 				end
+				local first = ECS_PAIR_FIRST(id)
+				idr = wildcard_records[first]
 				if idr and (bit32.btest(idr.flags, ECS_ID_IS_EXCLUSIVE) == true) then
 					local cr = idr.records[src.id]
 					if cr then
@@ -6763,13 +6732,14 @@ local function world_new(DEBUG: boolean?)
 				if not to then
 					to = find_archetype_with(world, id, src)
 					if not idr then
-						idr = component_index[wc]
+						idr = wildcard_records[first]
 					end
 					edge[id] = to
 					archetype_edges[(to :: Archetype).id][id] = src
 				end
-			else
-				if bit32.btest(idr.flags, ECS_ID_IS_EXCLUSIVE) then
+			elseif src.hook_flags ~= 0 and bit32.btest(src.hook_flags, ECS_HOOK_ON_REMOVE) then
+				idr = wildcard_records[ECS_PAIR_FIRST(id)]
+				if idr and bit32.btest(idr.flags, ECS_ID_IS_EXCLUSIVE) then
 					local on_remove = idr.on_remove
 					if on_remove then
 						local cr = idr.records[src.id]
@@ -6787,29 +6757,32 @@ local function world_new(DEBUG: boolean?)
 				end
 			end
 		else
-			idr = component_index[id] or id_record_ensure(world, id)
-			local sparse = idr.sparse
+			local rec = component_index[id] or id_record_ensure(world, id)
+			local sparse = rec.sparse
 			if sparse then
-				if idr.on_add then
-					dont_fragment_insert(world, record, entity, id, idr, nil, false)
+				if rec.on_add then
+					dont_fragment_insert(world, record, entity, id, rec, nil, false)
 					return
 				end
 				local key = ECS_ENTITY_T_LO(entity)
 				local map_max = sparse.map_max
-				if key <= map_max and buffer.readu32(sparse.map, key * 4) ~= 0 then
+				local map = sparse.map
+				local key_off = key * 4
+				if key <= map_max and buffer.readu32(map, key_off) ~= 0 then
 					return
 				end
 				local n = sparse.size + 1
 				if n > sparse.capacity or key > map_max then
 					pool_insert(sparse, entity, nil)
 				else
-					buffer.writeu32(sparse.map, key * 4, n)
+					buffer.writeu32(map, key_off, n)
 					buffer.writef64(sparse.entities, (n - 1) * 8, entity)
 					sparse.size = n
 				end
 				record.df = true
 				return
 			end
+			idr = rec
 			local edges = archetype_edges
 			local edge = edges[src.id]
 
@@ -6831,10 +6804,12 @@ local function world_new(DEBUG: boolean?)
 			end
 		end
 
-		local on_add = idr.on_add
-
-		if on_add then
-			on_add(entity, id, nil, src)
+		local to_hooks = to.hook_flags
+		if to_hooks ~= 0 and bit32.btest(to_hooks, ECS_HOOK_ON_ADD) then
+			local on_add = (if idr then idr else component_index[id]).on_add
+			if on_add then
+				on_add(entity, id, nil, src)
+			end
 		end
 	end
 
@@ -6932,7 +6907,7 @@ local function world_new(DEBUG: boolean?)
 				table.insert(listeners, existing_hook)
 			end
 
-			local idr_pair = component_index[ECS_PAIR(component, EcsWildcard)]
+			local idr_pair = wildcard_records[ECS_ENTITY_T_LO(component)]
 
 			if idr_pair then
 				local wc_pairs = idr_pair.wildcard_pairs
@@ -6941,11 +6916,19 @@ local function world_new(DEBUG: boolean?)
 						cr.on_add = on_add
 					end
 				end
+				for archetype_id in idr_pair.records do
+					local a = archetypes[archetype_id]
+					a.hook_flags = bit32.bor(a.hook_flags, ECS_HOOK_ON_ADD)
+				end
 				idr_pair.on_add = on_add
 			else
 				local idr = component_index[component]
 				if idr then
 					idr.on_add = on_add
+					for archetype_id in idr.records do
+						local a = archetypes[archetype_id]
+						a.hook_flags = bit32.bor(a.hook_flags, ECS_HOOK_ON_ADD)
+					end
 				end
 			end
 			world_set(world, component, EcsOnAdd, on_add)
@@ -6979,7 +6962,7 @@ local function world_new(DEBUG: boolean?)
 				table.insert(listeners, existing_hook)
 			end
 
-			local idr_pair = component_index[ECS_PAIR(component, EcsWildcard)]
+			local idr_pair = wildcard_records[ECS_ENTITY_T_LO(component)]
 
 			if idr_pair then
 				local wc_pairs = idr_pair.wildcard_pairs
@@ -6988,12 +6971,20 @@ local function world_new(DEBUG: boolean?)
 						cr.on_change = on_change
 					end
 				end
+				for archetype_id in idr_pair.records do
+					local a = archetypes[archetype_id]
+					a.hook_flags = bit32.bor(a.hook_flags, ECS_HOOK_ON_CHANGE)
+				end
 
 				idr_pair.on_change = on_change
 			else
 				local idr = component_index[component]
 				if idr then
 					idr.on_change = on_change
+					for archetype_id in idr.records do
+						local a = archetypes[archetype_id]
+						a.hook_flags = bit32.bor(a.hook_flags, ECS_HOOK_ON_CHANGE)
+					end
 				end
 			end
 
@@ -7025,7 +7016,7 @@ local function world_new(DEBUG: boolean?)
 				table.insert(listeners, existing_hook)
 			end
 
-			local idr_pair = component_index[ECS_PAIR(component, EcsWildcard)]
+			local idr_pair = wildcard_records[ECS_ENTITY_T_LO(component)]
 
 			if idr_pair then
 				local wc_pairs = idr_pair.wildcard_pairs
@@ -7034,12 +7025,20 @@ local function world_new(DEBUG: boolean?)
 						cr.on_remove = on_remove
 					end
 				end
+				for archetype_id in idr_pair.records do
+					local a = archetypes[archetype_id]
+					a.hook_flags = bit32.bor(a.hook_flags, ECS_HOOK_ON_REMOVE)
+				end
 
 				idr_pair.on_remove = on_remove
 			else
 				local idr = component_index[component]
 				if idr then
 					idr.on_remove = on_remove
+					for archetype_id in idr.records do
+						local a = archetypes[archetype_id]
+						a.hook_flags = bit32.bor(a.hook_flags, ECS_HOOK_ON_REMOVE)
+					end
 				end
 			end
 
@@ -7115,14 +7114,13 @@ local function world_new(DEBUG: boolean?)
 			return nil
 		end
 
-		local r = ECS_PAIR(relation, EcsWildcard)
-		local idr = component_index[r]
+		local idr = wildcard_records[ECS_ENTITY_T_LO(relation)]
 
 		if not idr then
 			return nil
 		end
 
-			local archetype_id = archetype.id
+		local archetype_id = archetype.id
 		local count = idr.counts[archetype_id]
 		if not count then
 			local wsparse = idr.sparse
@@ -7163,7 +7161,24 @@ local function world_new(DEBUG: boolean?)
 	end
 
 	local function world_parent(world: world, entity: i53): i53?
-		return world_target(world, entity, EcsChildOf, 0)
+		local record = entity_index_try_get_unsafe(entity)
+		if not record then
+			return nil
+		end
+		local idr = wildcard_records[EcsChildOf]
+		if not idr then
+			return nil
+		end
+		local archetype = record.archetype
+		local start = idr.records[archetype.id]
+		if not start then
+			return nil
+		end
+		local pair_id = archetype.types[start]
+		if not pair_id then
+			return nil
+		end
+		return entity_index_get_alive(entity_index, ECS_PAIR_SECOND(pair_id))
 	end
 
 	local function world_entity(world: world, entity: i53?): i53
@@ -7275,11 +7290,12 @@ local function world_new(DEBUG: boolean?)
 		local from = record.archetype
 
 		if from.owned_columns_map[id] then
-			local idr = component_index[id]
-			local on_remove = idr.on_remove
-
-			if on_remove then
-				on_remove(entity, id)
+			local from_hooks = from.hook_flags
+			if from_hooks ~= 0 and bit32.btest(from_hooks, ECS_HOOK_ON_REMOVE) then
+				local on_remove = component_index[id].on_remove
+				if on_remove then
+					on_remove(entity, id)
+				end
 			end
 
 			local to = archetype_traverse_remove(world, id, record.archetype)
@@ -7306,6 +7322,49 @@ local function world_new(DEBUG: boolean?)
 	local dont_fragment_delete_relation
 	local dont_fragment_delete_target
 
+	-- Moves all entities from `from` (which is about to be destroyed) into `to`
+	-- using table.move only, preserving `to.entities` and `to.columns` table
+	-- identities for any callers holding references to them.
+	local function archetype_transfer_all_destroy(from: archetype, to: archetype)
+		local n = from.count
+		if n == 0 then
+			return
+		end
+		local from_entities = from.entities
+		if to == ROOT_ARCHETYPE then
+			for i = 1, n do
+				local r = eindex_sparse_array[ECS_ENTITY_T_LO(from_entities[i])]
+				r.archetype = ROOT_ARCHETYPE
+				r.row = 0
+			end
+			table.clear(from_entities)
+			from.count = 0
+			return
+		end
+
+		local base = to.count
+		table.move(from_entities, 1, n, base + 1, to.entities)
+		for i = 1, n do
+			local r = eindex_sparse_array[ECS_ENTITY_T_LO(from_entities[i])]
+			r.archetype = to
+			r.row = base + i
+		end
+		to.count = base + n
+
+		local from_cols_map = from.owned_columns_map
+		local to_data_cols = to.data_columns
+		local to_data_ids = to.data_ids
+		for i = 1, to.data_count do
+			local src_col = from_cols_map[to_data_ids[i]]
+			if src_col then
+				table.move(src_col, 1, n, base + 1, to_data_cols[i])
+			end
+		end
+
+		table.clear(from_entities)
+		from.count = 0
+	end
+
 	local function world_delete(world: world, entity: i53)
 		local record = entity_index_try_get_unsafe(entity)
 		if not record then
@@ -7320,7 +7379,7 @@ local function world_new(DEBUG: boolean?)
 
 			local idr_t = component_index[tgt]
 			local idr = component_index[entity]
-			local idr_r = component_index[rel]
+			local idr_r = wildcard_records[ECS_ENTITY_T_LO(entity)]
 
 			if idr then
 				if bit32.btest(idr.flags, ECS_ID_MARKED_FOR_DELETE) then
@@ -7406,13 +7465,7 @@ local function world_new(DEBUG: boolean?)
 							if to == idr_archetype then
 								idr_archetype.columns_map[entity] = nil
 							else
-								local entities = idr_archetype.entities
-								local n = #entities
-								for i = n, 1, -1 do
-									local e = entities[i]
-									local r = eindex_sparse_array[ECS_ID(e :: number)]
-									inner_entity_move(e, r, to)
-								end
+								archetype_transfer_all_destroy(idr_archetype, to)
 							end
 							archetype_destroy(world, idr_archetype)
 						end
@@ -7472,34 +7525,43 @@ local function world_new(DEBUG: boolean?)
 						local id, id_record = next(to_remove)
 						local to = archetype_traverse_remove(world, id::i53, idr_t_archetype)
 						local on_remove = id_record.on_remove
-						for row = #entities, 1, -1 do
-							local child = entities[row]
-							local r = entity_index_try_get_unsafe(child)::record
-							local dst = to
-							if on_remove then
+						if on_remove then
+							for row = #entities, 1, -1 do
+								local child = entities[row]
+								local r = entity_index_try_get_unsafe(child)::record
 								on_remove(child, id :: i53)
+								inner_entity_move(child, r, to)
 							end
-							inner_entity_move(child, r, dst)
+						else
+							archetype_transfer_all_destroy(idr_t_archetype, to)
 						end
 						archetype_destroy(world, idr_t_archetype)
 					else
 						local dst_types = table.clone(idr_t_archetype.types)
-						for id in to_remove do
+						local has_on_remove = false
+						for id, component_record in to_remove do
 							table.remove(dst_types, table.find(dst_types, id))
+							if component_record.on_remove then
+								has_on_remove = true
+							end
 						end
 
 						local dst = archetype_ensure(world, dst_types)
 
-						for row = #entities, 1, -1 do
-							local child = entities[row]
-							local r = entity_index_try_get_unsafe(child) :: record
-							for id, component_record in to_remove do
-								local on_remove = component_record.on_remove
-								if on_remove then
-									on_remove(child, id)
+						if has_on_remove then
+							for row = #entities, 1, -1 do
+								local child = entities[row]
+								local r = entity_index_try_get_unsafe(child) :: record
+								for id, component_record in to_remove do
+									local on_remove = component_record.on_remove
+									if on_remove then
+										on_remove(child, id)
+									end
 								end
+								inner_entity_move(child, r, dst)
 							end
-							inner_entity_move(child, r, dst)
+						else
+							archetype_transfer_all_destroy(idr_t_archetype, dst)
 						end
 						archetype_destroy(world, idr_t_archetype)
 					end
@@ -7541,6 +7603,7 @@ local function world_new(DEBUG: boolean?)
 						local tr_count = counts[archetype_id]
 						local idr_r_types = idr_r_archetype.types
 						local dst = table.clone(idr_r_types)
+						local ran_hooks = false
 						for i = tr, tr + tr_count - 1 do
 							local id = idr_r_types[i]
 							local at = table.find(dst, id)
@@ -7549,6 +7612,7 @@ local function world_new(DEBUG: boolean?)
 							end
 							local on_remove = component_index[id].on_remove
 							if on_remove then
+								ran_hooks = true
 								-- NOTE(marcus): We assume these hooks do not move entities, since the destination is computed from the archetype they
 								-- were in before the hooks ran.
 								for _, entity in entities do
@@ -7559,10 +7623,14 @@ local function world_new(DEBUG: boolean?)
 
 						local node = archetype_ensure(world, dst)
 
-						for i = #entities, 1, -1 do
-							local e = entities[i]
-							local r = entity_index_try_get_unsafe(e) :: record
-							inner_entity_move(e, r, node)
+						if ran_hooks then
+							for i = #entities, 1, -1 do
+								local e = entities[i]
+								local r = entity_index_try_get_unsafe(e) :: record
+								inner_entity_move(e, r, node)
+							end
+						else
+							archetype_transfer_all_destroy(idr_r_archetype, node)
 						end
 						archetype_destroy(world, idr_r_archetype)
 					end
@@ -7593,11 +7661,14 @@ local function world_new(DEBUG: boolean?)
 		local archetype = record.archetype
 		if archetype and record.row ~= 0 then
 			-- Hooks run while the archetype and component records are still valid.
-			local id_types = archetype.types
-			for i, cr in archetype.idrs do
-				local on_remove = cr.on_remove
-				if on_remove then
-					on_remove(entity, id_types[i], true)
+			local arch_hooks = archetype.hook_flags
+		if arch_hooks ~= 0 and bit32.btest(arch_hooks, ECS_HOOK_ON_REMOVE) then
+				local id_types = archetype.types
+				for i, cr in archetype.idrs do
+					local on_remove = cr.on_remove
+					if on_remove then
+						on_remove(entity, id_types[i], true)
+					end
 				end
 			end
 			-- An on_remove hook can move the entity, so row is read again.
@@ -7713,6 +7784,7 @@ local function world_new(DEBUG: boolean?)
 		pool_reset(wsparse)
 		world.df_records[rel] = nil :: any
 		component_index[rel] = nil :: any
+		wildcard_records[ECS_PAIR_FIRST(rel)] = nil :: any
 	end
 
 	function dont_fragment_delete_target(idr_t: componentrecord)
@@ -7738,7 +7810,7 @@ local function world_new(DEBUG: boolean?)
 				end
 			end
 			component_index[pair_id] = nil :: any
-			local idr_wc = component_index[ECS_PAIR(ECS_PAIR_FIRST(pair_id), EcsWildcard)]
+			local idr_wc = wildcard_records[ECS_PAIR_FIRST(pair_id)]
 			if idr_wc then
 				local wc_pairs = idr_wc.wildcard_pairs
 				if wc_pairs then
@@ -7766,11 +7838,14 @@ local function world_new(DEBUG: boolean?)
 		if record.row == 0 then return end
 
 		local archetype = record.archetype
-		local id_types = archetype.types
-		for i, idr in archetype.idrs do
-			local on_remove = idr.on_remove
-			if on_remove then
-				on_remove(entity, id_types[i])
+		local arch_hooks = archetype.hook_flags
+		if arch_hooks ~= 0 and bit32.btest(arch_hooks, ECS_HOOK_ON_REMOVE) then
+			local id_types = archetype.types
+			for i, idr in archetype.idrs do
+				local on_remove = idr.on_remove
+				if on_remove then
+					on_remove(entity, id_types[i])
+				end
 			end
 		end
 		archetype_delete(world, record.archetype, record.row)
@@ -7801,7 +7876,7 @@ local function world_new(DEBUG: boolean?)
 
 	local function world_cleanup(world: world)
 		for _, archetype in archetypes do
-			if #archetype.entities == 0 then
+			if archetype.count == 0 then
 				archetype_destroy(world, archetype)
 			end
 		end
@@ -8039,7 +8114,7 @@ local function world_new(DEBUG: boolean?)
 		-- and it could not tell a late trait removal from delete cleanup.
 		local function trait_guard(entity: i53, id: i53)
 			local component_index = world.component_index
-			if component_index[entity] ~= nil or component_index[ECS_PAIR(entity, EcsWildcard)] ~= nil then
+			if component_index[entity] ~= nil or wildcard_records[ECS_ENTITY_T_LO(entity)] ~= nil then
 				error(ECS_DEBUG_ERROR_TRAIT_IN_USE)
 			end
 		end
