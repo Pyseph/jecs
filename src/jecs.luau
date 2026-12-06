@@ -1878,11 +1878,12 @@ local function query_archetypes(query: query, override: boolean?)
 		local df_enabled = world.df_enabled
 
 		local idr: componentrecord?
+		local leading_idx = 0
 		local with = query.filter_with
 		local df_with: { i53 }?
 		local df_union_with: { i53 }?
 		local has_recordless = false
-		for _, id in with do
+		for i, id in with do
 			local map = component_index[id]
 			if not map then
 				has_recordless = true
@@ -1921,6 +1922,7 @@ local function query_archetypes(query: query, override: boolean?)
 
 			if idr == nil or (map.size :: number) < (idr.size :: number) then
 				idr = map
+				leading_idx = i
 			end
 		end
 
@@ -1996,7 +1998,76 @@ local function query_archetypes(query: query, override: boolean?)
 		end
 
 		local n_compatible = 0
-		for _, archetype_id in idr.cache do
+		local cache = idr.cache
+		if without == nil and frag_with == with then
+			local n_with = #with
+			if n_with == 1 then
+				for _, archetype_id in cache do
+					local archetype = archetypes[archetype_id]
+					if archetype then
+						n_compatible += 1
+						compatible_archetypes[n_compatible] = archetype
+					end
+				end
+			elseif n_with == 2 then
+				local c1 = with[if leading_idx == 1 then 2 else 1]
+				for _, archetype_id in cache do
+					local archetype = archetypes[archetype_id]
+					if archetype and archetype.columns_map[c1] then
+						n_compatible += 1
+						compatible_archetypes[n_compatible] = archetype
+					end
+				end
+			elseif n_with == 3 then
+				local c1 = with[if leading_idx == 1 then 2 else 1]
+				local c2 = with[if leading_idx == 3 then 2 else 3]
+				for _, archetype_id in cache do
+					local archetype = archetypes[archetype_id]
+					if archetype then
+						local cm = archetype.columns_map
+						if cm[c1] and cm[c2] then
+							n_compatible += 1
+							compatible_archetypes[n_compatible] = archetype
+						end
+					end
+				end
+			elseif n_with == 4 then
+				local c1 = with[if leading_idx == 1 then 2 else 1]
+				local c2 = with[if leading_idx <= 2 then 3 else 2]
+				local c3 = with[if leading_idx == 4 then 3 else 4]
+				for _, archetype_id in cache do
+					local archetype = archetypes[archetype_id]
+					if archetype then
+						local cm = archetype.columns_map
+						if cm[c1] and cm[c2] and cm[c3] then
+							n_compatible += 1
+							compatible_archetypes[n_compatible] = archetype
+						end
+					end
+				end
+			else
+				for _, archetype_id in cache do
+					local archetype = archetypes[archetype_id]
+					if archetype then
+						local cm = archetype.columns_map
+						local ok = true
+						for j = 1, n_with do
+							if j ~= leading_idx and not cm[with[j]] then
+								ok = false
+								break
+							end
+						end
+						if ok then
+							n_compatible += 1
+							compatible_archetypes[n_compatible] = archetype
+						end
+					end
+				end
+			end
+			return compatible_archetypes
+		end
+
+		for _, archetype_id in cache do
 			local archetype = archetypes[archetype_id]
 			if archetype == nil then
 				continue
