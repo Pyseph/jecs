@@ -7322,6 +7322,49 @@ local function world_new(DEBUG: boolean?)
 	local dont_fragment_delete_relation
 	local dont_fragment_delete_target
 
+	-- Moves all entities from `from` (which is about to be destroyed) into `to`
+	-- using table.move only, preserving `to.entities` and `to.columns` table
+	-- identities for any callers holding references to them.
+	local function archetype_transfer_all_destroy(from: archetype, to: archetype)
+		local n = from.count
+		if n == 0 then
+			return
+		end
+		local from_entities = from.entities
+		if to == ROOT_ARCHETYPE then
+			for i = 1, n do
+				local r = eindex_sparse_array[ECS_ENTITY_T_LO(from_entities[i])]
+				r.archetype = ROOT_ARCHETYPE
+				r.row = 0
+			end
+			table.clear(from_entities)
+			from.count = 0
+			return
+		end
+
+		local base = to.count
+		table.move(from_entities, 1, n, base + 1, to.entities)
+		for i = 1, n do
+			local r = eindex_sparse_array[ECS_ENTITY_T_LO(from_entities[i])]
+			r.archetype = to
+			r.row = base + i
+		end
+		to.count = base + n
+
+		local from_cols_map = from.owned_columns_map
+		local to_data_cols = to.data_columns
+		local to_data_ids = to.data_ids
+		for i = 1, to.data_count do
+			local src_col = from_cols_map[to_data_ids[i]]
+			if src_col then
+				table.move(src_col, 1, n, base + 1, to_data_cols[i])
+			end
+		end
+
+		table.clear(from_entities)
+		from.count = 0
+	end
+
 	local function world_delete(world: world, entity: i53)
 		local record = entity_index_try_get_unsafe(entity)
 		if not record then
@@ -7422,13 +7465,7 @@ local function world_new(DEBUG: boolean?)
 							if to == idr_archetype then
 								idr_archetype.columns_map[entity] = nil
 							else
-								local entities = idr_archetype.entities
-								local n = #entities
-								for i = n, 1, -1 do
-									local e = entities[i]
-									local r = eindex_sparse_array[ECS_ID(e :: number)]
-									inner_entity_move(e, r, to)
-								end
+								archetype_transfer_all_destroy(idr_archetype, to)
 							end
 							archetype_destroy(world, idr_archetype)
 						end
@@ -7488,34 +7525,43 @@ local function world_new(DEBUG: boolean?)
 						local id, id_record = next(to_remove)
 						local to = archetype_traverse_remove(world, id::i53, idr_t_archetype)
 						local on_remove = id_record.on_remove
-						for row = #entities, 1, -1 do
-							local child = entities[row]
-							local r = entity_index_try_get_unsafe(child)::record
-							local dst = to
-							if on_remove then
+						if on_remove then
+							for row = #entities, 1, -1 do
+								local child = entities[row]
+								local r = entity_index_try_get_unsafe(child)::record
 								on_remove(child, id :: i53)
+								inner_entity_move(child, r, to)
 							end
-							inner_entity_move(child, r, dst)
+						else
+							archetype_transfer_all_destroy(idr_t_archetype, to)
 						end
 						archetype_destroy(world, idr_t_archetype)
 					else
 						local dst_types = table.clone(idr_t_archetype.types)
-						for id in to_remove do
+						local has_on_remove = false
+						for id, component_record in to_remove do
 							table.remove(dst_types, table.find(dst_types, id))
+							if component_record.on_remove then
+								has_on_remove = true
+							end
 						end
 
 						local dst = archetype_ensure(world, dst_types)
 
-						for row = #entities, 1, -1 do
-							local child = entities[row]
-							local r = entity_index_try_get_unsafe(child) :: record
-							for id, component_record in to_remove do
-								local on_remove = component_record.on_remove
-								if on_remove then
-									on_remove(child, id)
+						if has_on_remove then
+							for row = #entities, 1, -1 do
+								local child = entities[row]
+								local r = entity_index_try_get_unsafe(child) :: record
+								for id, component_record in to_remove do
+									local on_remove = component_record.on_remove
+									if on_remove then
+										on_remove(child, id)
+									end
 								end
+								inner_entity_move(child, r, dst)
 							end
-							inner_entity_move(child, r, dst)
+						else
+							archetype_transfer_all_destroy(idr_t_archetype, dst)
 						end
 						archetype_destroy(world, idr_t_archetype)
 					end
@@ -7557,6 +7603,7 @@ local function world_new(DEBUG: boolean?)
 						local tr_count = counts[archetype_id]
 						local idr_r_types = idr_r_archetype.types
 						local dst = table.clone(idr_r_types)
+						local ran_hooks = false
 						for i = tr, tr + tr_count - 1 do
 							local id = idr_r_types[i]
 							local at = table.find(dst, id)
@@ -7565,6 +7612,7 @@ local function world_new(DEBUG: boolean?)
 							end
 							local on_remove = component_index[id].on_remove
 							if on_remove then
+								ran_hooks = true
 								-- NOTE(marcus): We assume these hooks do not move entities, since the destination is computed from the archetype they
 								-- were in before the hooks ran.
 								for _, entity in entities do
@@ -7575,10 +7623,14 @@ local function world_new(DEBUG: boolean?)
 
 						local node = archetype_ensure(world, dst)
 
-						for i = #entities, 1, -1 do
-							local e = entities[i]
-							local r = entity_index_try_get_unsafe(e) :: record
-							inner_entity_move(e, r, node)
+						if ran_hooks then
+							for i = #entities, 1, -1 do
+								local e = entities[i]
+								local r = entity_index_try_get_unsafe(e) :: record
+								inner_entity_move(e, r, node)
+							end
+						else
+							archetype_transfer_all_destroy(idr_r_archetype, node)
 						end
 						archetype_destroy(world, idr_r_archetype)
 					end
