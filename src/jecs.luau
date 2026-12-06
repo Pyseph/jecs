@@ -4950,49 +4950,64 @@ end
 local function query_iter_init(query: QueryInner): () -> (number, ...any)
 	local world_query_iter_next
 
-	local compatible_archetypes_u = query_archetypes(query::any) :: { Archetype }
+	local compatible_archetypes_u = query_archetypes(query::any) :: { archetype }
 	if query.df then
 		return query_iter_df_init(query :: any) :: any
 	end
 	local last_archetype_u = 1
-	local archetype_u = compatible_archetypes_u[1]
+	local archetype_u: archetype? = compatible_archetypes_u[1]
 	if not archetype_u then
 		return NOOP :: () -> (number, ...any)
 	end
+	while archetype_u and archetype_u.count == 0 do
+		last_archetype_u += 1
+		archetype_u = compatible_archetypes_u[last_archetype_u]
+	end
+	if not archetype_u then
+		return NOOP :: () -> (number, ...any)
+	end
+
 	local entities_u = archetype_u.entities
-	local i_u = #entities_u
+	local i_u = archetype_u.count
 	local columns_map_u = archetype_u.columns_map
 
 	local ids_u = query.ids
 
-	local id0, id1, id2, id3, id4, id5, id6, id7, id8 = unpack(ids_u :: { Component })
+	local id0, id1, id2, id3, id4, id5, id6, id7, id8 = unpack(ids_u :: { i53 })
 	local col0_u: Column, col1_u: Column, col2_u: Column, col3_u: Column
 	local col4_u: Column, col5_u: Column, col6_u: Column, col7_u: Column
 
 	if not id0 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				i_u = row - 1
+				return e
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1]
+				end
 				entities_u = entities
+				i_u = n - 1
+				return entities[n]
 			end
-			i_u -= 1
-			return e
 		end
 		query.next = world_query_iter_next
 		return world_query_iter_next
@@ -5044,413 +5059,336 @@ local function query_iter_init(query: QueryInner): () -> (number, ...any)
 
 	if not id1 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0 = col0_u
+				i_u = row - 1
+				return e, c0[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local col0 = archetype.columns_map[id0]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
+				i_u = n - 1
 				col0_u = col0
+				return entities[n], col0[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row]
 		end
 	elseif not id2 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-
-			while e == nil do
-				last_archetype_u += 1
-			local compatible_archetypes = compatible_archetypes_u
-			local archetype = compatible_archetypes[last_archetype_u]
-			archetype_u = archetype
-
-			if not archetype then
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1 = col0_u, col1_u
+				i_u = row - 1
+				return e, c0[row], c1[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
+				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1 = cm[id0], cm[id1]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col0_u = col0
-				col1_u = col1
+				i_u = n - 1
+				col0_u, col1_u = col0, col1
+				return entities[n], col0[n], col1[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row]
 		end
 	elseif not id3 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2 = col0_u, col1_u, col2_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2 = cm[id0], cm[id1], cm[id2]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
+				i_u = n - 1
+				col0_u, col1_u, col2_u = col0, col1, col2
+				return entities[n], col0[n], col1[n], col2[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row]
 		end
 	elseif not id4 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3 = col0_u, col1_u, col2_u, col3_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3 = cm[id0], cm[id1], cm[id2], cm[id3]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u = col0, col1, col2, col3
+				return entities[n], col0[n], col1[n], col2[n], col3[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row]
 		end
 	elseif not id5 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3, c4 = col0_u, col1_u, col2_u, col3_u, col4_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row], c4[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1], col4[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u = col0, col1, col2, col3, col4
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row]
 		end
 	elseif not id6 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-			local col5 = col5_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3, c4, c5 = col0_u, col1_u, col2_u, col3_u, col4_u, col5_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row], c4[row], c5[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4, col5 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4], cm[id5]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1], col4[1], col5[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col5 = columns_map[id5]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
-				col5_u = col5
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u, col5_u = col0, col1, col2, col3, col4, col5
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n], col5[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row], col5[row]
 		end
 	elseif not id7 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-			local col5 = col5_u
-			local col6 = col6_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3, c4, c5, c6 = col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row], c4[row], c5[row], c6[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4, col5, col6 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4], cm[id5], cm[id6]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1], col4[1], col5[1], col6[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col5 = columns_map[id5]
-				col6 = columns_map[id6]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
-				col5_u = col5
-				col6_u = col6
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u = col0, col1, col2, col3, col4, col5, col6
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n], col5[n], col6[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row], col5[row], col6[row]
 		end
 	elseif not id8 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-			local col5 = col5_u
-			local col6 = col6_u
-			local col7 = col7_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3, c4, c5, c6, c7 = col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u, col7_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row], c4[row], c5[row], c6[row], c7[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4, col5, col6, col7 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4], cm[id5], cm[id6], cm[id7]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1], col4[1], col5[1], col6[1], col7[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col5 = columns_map[id5]
-				col6 = columns_map[id6]
-				col7 = columns_map[id7]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
-				col5_u = col5
-				col6_u = col6
-				col7_u = col7
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u, col7_u = col0, col1, col2, col3, col4, col5, col6, col7
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n], col5[n], col6[n], col7[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row], col5[row], col6[row], col7[row]
 		end
 	else
-		local output = {}
 		local ids_len = #ids_u
+		local extra_len = ids_len - 8
+		local extra_cols_u = table.create(extra_len) :: { Column }
+		for k = 1, extra_len do
+			extra_cols_u[k] = columns_map_u[ids_u[k + 8] :: any]
+		end
+		local output = table.create(extra_len)
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-			local col5 = col5_u
-			local col6 = col6_u
-			local col7 = col7_u
-			local ids = ids_u
-			local columns_map = columns_map_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				i_u = row - 1
+				for k = 1, extra_len do
+					output[k] = extra_cols_u[k][row]
+				end
+				return e, col0_u[row], col1_u[row], col2_u[row], col3_u[row], col4_u[row], col5_u[row], col6_u[row], col7_u[row], unpack(output, 1, extra_len)
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4, col5, col6, col7 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4], cm[id5], cm[id6], cm[id7]
+				for k = 1, extra_len do
+					local ec = cm[ids_u[k + 8] :: any]
+					extra_cols_u[k] = ec
+					output[k] = ec[n]
+				end
+				last_archetype_u = idx
 				entities_u = entities
-				columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col5 = columns_map[id5]
-				col6 = columns_map[id6]
-				col7 = columns_map[id7]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
-				col5_u = col5
-				col6_u = col6
-				col7_u = col7
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u, col7_u = col0, col1, col2, col3, col4, col5, col6, col7
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n], col5[n], col6[n], col7[n], unpack(output, 1, extra_len)
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			for i = 9, ids_len do
-				output[i - 8] = columns_map[ids[i]::any][row]
-			end
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row], col5[row], col6[row], col7[row], unpack(output)
 		end
 	end
 
@@ -5655,19 +5593,10 @@ local function query_cached(query: query)
 
 	local compatible_archetypes_u = archetypes :: { archetype }
 	local last_archetype_u = 1
-	local archetype_u = compatible_archetypes_u[1]
-	local entities_u: { i53 }
-	local i_u: number
-	local columns_map_u: { [i53]: Column }
-	if not archetype_u then
-		entities_u = {}
-		i_u = 0
-		columns_map_u = {}
-	else
-		entities_u = archetype_u.entities
-		i_u = #entities_u
-		columns_map_u = archetype_u.columns_map
-	end
+	local entities_u: { i53 } = NULL_ARRAY :: any
+	local i_u = 0
+	local extra_len = if id8 then #ids_u - 8 else 0
+	local extra_cols_u = if extra_len > 0 then table.create(extra_len) :: { Column } else NULL_ARRAY :: any
 
 	-- One observer per event is enough since archetype events fire for every component of the archetype.
 	local observable = world.observable
@@ -5718,60 +5647,68 @@ local function query_cached(query: query)
 	table.insert(query_cache_on_delete, observer_for_delete)
 
 	local function cached_query_iter()
-		last_archetype_u = 1
 		local compatible_archetypes = compatible_archetypes_u
-		archetype_u = compatible_archetypes[last_archetype_u]
-		if not archetype_u then
+		local idx = 1
+		local arch = compatible_archetypes[1]
+		while arch and arch.count == 0 do
+			idx += 1
+			arch = compatible_archetypes[idx]
+		end
+		if not arch then
 			return NOOP
 		end
-		entities_u = archetype_u.entities
-		i_u = #entities_u
-		columns_map_u = archetype_u.columns_map
+		last_archetype_u = idx
+		entities_u = arch.entities
+		i_u = arch.count
+		local cm = arch.columns_map
 		if not id0 then
 		elseif not id1 then
-			col0_u = columns_map_u[id0]
+			col0_u = cm[id0]
 		elseif not id2 then
-			col0_u = columns_map_u[id0]
-			col1_u = columns_map_u[id1]
+			col0_u = cm[id0]
+			col1_u = cm[id1]
 		elseif not id3 then
-			col0_u = columns_map_u[id0]
-			col1_u = columns_map_u[id1]
-			col2_u = columns_map_u[id2]
+			col0_u = cm[id0]
+			col1_u = cm[id1]
+			col2_u = cm[id2]
 		elseif not id4 then
-			col0_u = columns_map_u[id0]
-			col1_u = columns_map_u[id1]
-			col2_u = columns_map_u[id2]
-			col3_u = columns_map_u[id3]
+			col0_u = cm[id0]
+			col1_u = cm[id1]
+			col2_u = cm[id2]
+			col3_u = cm[id3]
 		elseif not id5 then
-			col0_u = columns_map_u[id0]
-			col1_u = columns_map_u[id1]
-			col2_u = columns_map_u[id2]
-			col3_u = columns_map_u[id3]
-			col4_u = columns_map_u[id4]
+			col0_u = cm[id0]
+			col1_u = cm[id1]
+			col2_u = cm[id2]
+			col3_u = cm[id3]
+			col4_u = cm[id4]
 		elseif not id6 then
-			col0_u = columns_map_u[id0]
-			col1_u = columns_map_u[id1]
-			col2_u = columns_map_u[id2]
-			col3_u = columns_map_u[id3]
-			col4_u = columns_map_u[id4]
-			col5_u = columns_map_u[id5]
+			col0_u = cm[id0]
+			col1_u = cm[id1]
+			col2_u = cm[id2]
+			col3_u = cm[id3]
+			col4_u = cm[id4]
+			col5_u = cm[id5]
 		elseif not id7 then
-			col0_u = columns_map_u[id0]
-			col1_u = columns_map_u[id1]
-			col2_u = columns_map_u[id2]
-			col3_u = columns_map_u[id3]
-			col4_u = columns_map_u[id4]
-			col5_u = columns_map_u[id5]
-			col6_u = columns_map_u[id6]
+			col0_u = cm[id0]
+			col1_u = cm[id1]
+			col2_u = cm[id2]
+			col3_u = cm[id3]
+			col4_u = cm[id4]
+			col5_u = cm[id5]
+			col6_u = cm[id6]
 		else
-			col0_u = columns_map_u[id0]
-			col1_u = columns_map_u[id1]
-			col2_u = columns_map_u[id2]
-			col3_u = columns_map_u[id3]
-			col4_u = columns_map_u[id4]
-			col5_u = columns_map_u[id5]
-			col6_u = columns_map_u[id6]
-			col7_u = columns_map_u[id7]
+			col0_u = cm[id0]
+			col1_u = cm[id1]
+			col2_u = cm[id2]
+			col3_u = cm[id3]
+			col4_u = cm[id4]
+			col5_u = cm[id5]
+			col6_u = cm[id6]
+			col7_u = cm[id7]
+			for k = 1, extra_len do
+				extra_cols_u[k] = cm[ids_u[k + 8] :: any]
+			end
 		end
 
 		return world_query_iter_next
@@ -5779,438 +5716,362 @@ local function query_cached(query: query)
 
 	if not id0 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				i_u = row - 1
+				return e
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1]
+				end
 				entities_u = entities
+				i_u = n - 1
+				return entities[n]
 			end
-			i_u -= 1
-			return e
 		end
 	elseif not id1 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0 = col0_u
+				i_u = row - 1
+				return e, c0[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local col0 = archetype.columns_map[id0]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
+				i_u = n - 1
 				col0_u = col0
+				return entities[n], col0[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row]
 		end
 	elseif not id2 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1 = col0_u, col1_u
+				i_u = row - 1
+				return e, c0[row], c1[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1 = cm[id0], cm[id1]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col0_u = col0
-				col1_u = col1
+				i_u = n - 1
+				col0_u, col1_u = col0, col1
+				return entities[n], col0[n], col1[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row]
 		end
 	elseif not id3 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2 = col0_u, col1_u, col2_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2 = cm[id0], cm[id1], cm[id2]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
+				i_u = n - 1
+				col0_u, col1_u, col2_u = col0, col1, col2
+				return entities[n], col0[n], col1[n], col2[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row]
 		end
 	elseif not id4 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3 = col0_u, col1_u, col2_u, col3_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3 = cm[id0], cm[id1], cm[id2], cm[id3]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u = col0, col1, col2, col3
+				return entities[n], col0[n], col1[n], col2[n], col3[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row]
 		end
 	elseif not id5 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3, c4 = col0_u, col1_u, col2_u, col3_u, col4_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row], c4[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1], col4[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u = col0, col1, col2, col3, col4
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row]
 		end
 	elseif not id6 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-			local col5 = col5_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3, c4, c5 = col0_u, col1_u, col2_u, col3_u, col4_u, col5_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row], c4[row], c5[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4, col5 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4], cm[id5]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1], col4[1], col5[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col5 = columns_map[id5]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
-				col5_u = col5
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u, col5_u = col0, col1, col2, col3, col4, col5
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n], col5[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row], col5[row]
 		end
 	elseif not id7 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-			local col5 = col5_u
-			local col6 = col6_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3, c4, c5, c6 = col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row], c4[row], c5[row], c6[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4, col5, col6 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4], cm[id5], cm[id6]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1], col4[1], col5[1], col6[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col5 = columns_map[id5]
-				col6 = columns_map[id6]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
-				col5_u = col5
-				col6_u = col6
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u = col0, col1, col2, col3, col4, col5, col6
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n], col5[n], col6[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row], col5[row], col6[row]
 		end
 	elseif not id8 then
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-			local col5 = col5_u
-			local col6 = col6_u
-			local col7 = col7_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				local c0, c1, c2, c3, c4, c5, c6, c7 = col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u, col7_u
+				i_u = row - 1
+				return e, c0[row], c1[row], c2[row], c3[row], c4[row], c5[row], c6[row], c7[row]
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4, col5, col6, col7 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4], cm[id5], cm[id6], cm[id7]
+				last_archetype_u = idx
+				if n == 1 then
+					i_u = 0
+					return entities[1], col0[1], col1[1], col2[1], col3[1], col4[1], col5[1], col6[1], col7[1]
+				end
 				entities_u = entities
-				local columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col5 = columns_map[id5]
-				col6 = columns_map[id6]
-				col7 = columns_map[id7]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
-				col5_u = col5
-				col6_u = col6
-				col7_u = col7
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u, col7_u = col0, col1, col2, col3, col4, col5, col6, col7
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n], col5[n], col6[n], col7[n]
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row], col5[row], col6[row], col7[row]
 		end
 	else
-		local output = {}
-		local ids_len = #ids_u
+		local output = table.create(extra_len)
 		function world_query_iter_next(): any
-			local entities = entities_u
-			local e = entities[i_u]
-			local col0 = col0_u
-			local col1 = col1_u
-			local col2 = col2_u
-			local col3 = col3_u
-			local col4 = col4_u
-			local col5 = col5_u
-			local col6 = col6_u
-			local col7 = col7_u
-			local ids = ids_u
-			local columns_map = columns_map_u
-
-			while e == nil do
-				last_archetype_u += 1
-				local compatible_archetypes = compatible_archetypes_u
-				local archetype = compatible_archetypes[last_archetype_u]
-				archetype_u = archetype
-
+			local row = i_u
+			local e = entities_u[row]
+			if e then
+				i_u = row - 1
+				for k = 1, extra_len do
+					output[k] = extra_cols_u[k][row]
+				end
+				return e, col0_u[row], col1_u[row], col2_u[row], col3_u[row], col4_u[row], col5_u[row], col6_u[row], col7_u[row], unpack(output, 1, extra_len)
+			end
+			local idx = last_archetype_u
+			while true do
+				idx += 1
+				local archetype = compatible_archetypes_u[idx]
 				if not archetype then
+					last_archetype_u = idx
+					i_u = 0
 					return nil
 				end
-				entities = archetype.entities
-				i_u = #entities
-				if i_u == 0 then
+				local n = archetype.count
+				if n == 0 then
 					continue
 				end
-				e = entities[i_u]
+				local entities = archetype.entities
+				local cm = archetype.columns_map
+				local col0, col1, col2, col3, col4, col5, col6, col7 = cm[id0], cm[id1], cm[id2], cm[id3], cm[id4], cm[id5], cm[id6], cm[id7]
+				for k = 1, extra_len do
+					local ec = cm[ids_u[k + 8] :: any]
+					extra_cols_u[k] = ec
+					output[k] = ec[n]
+				end
+				last_archetype_u = idx
 				entities_u = entities
-				columns_map = archetype.columns_map
-				columns_map_u = columns_map
-				col0 = columns_map[id0]
-				col1 = columns_map[id1]
-				col2 = columns_map[id2]
-				col3 = columns_map[id3]
-				col4 = columns_map[id4]
-				col5 = columns_map[id5]
-				col6 = columns_map[id6]
-				col7 = columns_map[id7]
-				col0_u = col0
-				col1_u = col1
-				col2_u = col2
-				col3_u = col3
-				col4_u = col4
-				col5_u = col5
-				col6_u = col6
-				col7_u = col7
+				i_u = n - 1
+				col0_u, col1_u, col2_u, col3_u, col4_u, col5_u, col6_u, col7_u = col0, col1, col2, col3, col4, col5, col6, col7
+				return entities[n], col0[n], col1[n], col2[n], col3[n], col4[n], col5[n], col6[n], col7[n], unpack(output, 1, extra_len)
 			end
-
-			local row = i_u
-			i_u -= 1
-
-			for i = 9, ids_len do
-				output[i - 8] = columns_map[ids[i]::any][row]
-			end
-
-			return e, col0[row], col1[row], col2[row], col3[row], col4[row], col5[row], col6[row], col7[row], unpack(output)
 		end
 	end
 
@@ -6347,22 +6208,35 @@ local function world_each(world: world, id: i53): () -> i53
 	end
 
 	local entities = archetype.entities
-	local row = #entities
+	local row = archetype.count
 
 	return function()
-		local entity = entities[row]
-		while not entity do
+		local r = row
+		local entity = entities[r]
+		if entity then
+			row = r - 1
+			return entity
+		end
+		while true do
 			archetype_id = next(records, archetype_id) :: number
 			if not archetype_id then
+				row = 0
 				return nil :: any
 			end
 			archetype = archetypes[archetype_id]
-			entities = archetype.entities
-			row = #entities
-			entity = entities[row]
+			local n = archetype.count
+			if n == 0 then
+				continue
+			end
+			local ents = archetype.entities
+			if n == 1 then
+				row = 0
+				return ents[1]
+			end
+			entities = ents
+			row = n - 1
+			return ents[n]
 		end
-		row -= 1
-		return entity
 	end
 end
 
