@@ -162,10 +162,15 @@ export type observer = {
 type archetype = {
 	id: number,
 	types: { i53 },
+	type_count: number,
 	idrs: { componentrecord },
 	type: string,
 	entities: { i53 },
+	count: number,
 	columns: { Column },
+	data_columns: { Column },
+	data_ids: { i53 },
+	data_count: number,
 	columns_map: { [i53]: Column },
 	owned_columns_map: { [i53]: Column }
 }
@@ -758,62 +763,73 @@ end
 
 local function archetype_move(
 	entity_index: entityindex,
-	entity: i53,
 	to: archetype,
 	dst_row: i24,
 	from: archetype,
 	src_row: i24
 )
-	local src_columns = from.columns
-	local dst_entities = to.entities
 	local src_entities = from.entities
+	local last = from.count
+	local from_n = from.data_count
 
-	local last = #src_entities
-	local id_types = from.types
-	local columns_map = to.owned_columns_map
-
-	if src_row ~= last then
-		for i, column in src_columns do
-			if column == NULL_ARRAY then
-				continue
+	if from_n > 0 then
+		local src_cols = from.data_columns
+		if from_n == to.data_count and from.type_count ~= to.type_count then
+			local to_cols = to.data_columns
+			if src_row ~= last then
+				for i = 1, from_n do
+					local col = src_cols[i]
+					to_cols[i][dst_row] = col[src_row]
+					col[src_row] = col[last]
+					col[last] = nil
+				end
+			else
+				for i = 1, from_n do
+					local col = src_cols[i]
+					to_cols[i][dst_row] = col[src_row]
+					col[last] = nil
+				end
 			end
-			local dst_column = columns_map[id_types[i]]
-			if dst_column then
-				dst_column[dst_row] = column[src_row]
+		else
+			local src_ids = from.data_ids
+			local columns_map = to.owned_columns_map
+			if src_row ~= last then
+				for i = 1, from_n do
+					local col = src_cols[i]
+					local dst = columns_map[src_ids[i]]
+					if dst then
+						dst[dst_row] = col[src_row]
+					end
+					col[src_row] = col[last]
+					col[last] = nil
+				end
+			else
+				for i = 1, from_n do
+					local col = src_cols[i]
+					local dst = columns_map[src_ids[i]]
+					if dst then
+						dst[dst_row] = col[src_row]
+					end
+					col[last] = nil
+				end
 			end
-
-			column[src_row] = column[last]
-			column[last] = nil
-		end
-
-		local e2 = src_entities[last]
-		src_entities[src_row] = e2
-
-		local sparse_array = entity_index.sparse_array
-		local record2 = sparse_array[ECS_ID(e2)]
-		record2.row = src_row
-	else
-		for i, column in src_columns do
-			if column == NULL_ARRAY then
-				continue
-			end
-			local dst_column = columns_map[id_types[i]]
-			if dst_column then
-				dst_column[dst_row] = column[src_row]
-			end
-
-			column[last] = nil
 		end
 	end
 
+	if src_row ~= last then
+		local e2 = src_entities[last]
+		src_entities[src_row] = e2
+		entity_index.sparse_array[ECS_ENTITY_T_LO(e2)].row = src_row
+	end
+
 	src_entities[last] = nil
-	dst_entities[dst_row] = entity
+	from.count = last - 1
 end
 
 local function archetype_append(entity: i53, archetype: archetype): number
-	local entities = archetype.entities
-	local length = #entities + 1
-	entities[length] = entity
+	local length = archetype.count + 1
+	archetype.entities[length] = entity
+	archetype.count = length
 	return length
 end
 
@@ -828,7 +844,7 @@ local function entity_move(entity_index: entityindex, entity: i53, record: recor
 	local sourceRow = record.row
 	local from = record.archetype
 	local dst_row = archetype_append(entity, to)
-	archetype_move(entity_index, entity, to, dst_row, from, sourceRow)
+	archetype_move(entity_index, to, dst_row, from, sourceRow)
 	record.archetype = to
 	record.row = dst_row
 end
@@ -1492,17 +1508,25 @@ local function archetype_create(world: world, id_types: { i53 }, ty, prev: i53?)
 	local length = #id_types
 	local columns = (table.create(length) :: any) :: { Column }
 	local idrs = (table.create(length) :: any) :: { componentrecord }
+	local data_columns = {} :: { Column }
+	local data_ids = {} :: { i53 }
+	local data_count = 0
 
 	local columns_map: { [i53]: Column } = {}
 
 	local archetype: archetype = {
 		columns = columns,
+		data_columns = data_columns,
+		data_ids = data_ids,
+		data_count = 0,
 		columns_map = columns_map,
 		owned_columns_map = columns_map,
 		entities = {},
+		count = 0,
 		id = archetype_id,
 		type = ty,
 		types = id_types,
+		type_count = length,
 		idrs = idrs
 	}
 
@@ -1515,6 +1539,11 @@ local function archetype_create(world: world, id_types: { i53 }, ty, prev: i53?)
 		local is_tag = bit32.btest(idr_flags, ECS_ID_IS_TAG)
 		local column = if is_tag then NULL_ARRAY else {}
 		columns[i] = column
+		if not is_tag then
+			data_count += 1
+			data_columns[data_count] = column
+			data_ids[data_count] = component_id
+		end
 
 		archetype_append_to_records(idr, archetype_id, columns_map, component_id :: number, i, column)
 
@@ -1539,6 +1568,7 @@ local function archetype_create(world: world, id_types: { i53 }, ty, prev: i53?)
 			archetype_append_to_records(idr_t, archetype_id, columns_map, t, i, column)
 		end
 	end
+	archetype.data_count = data_count
 
 	if bit32.btest(all_flags, ECS_ID_DONT_FRAGMENT) then
 		error("archetype cannot contain a DontFragment id (use world:add/world:set)")
@@ -1725,47 +1755,32 @@ local function archetype_traverse_add(world: world, id: i53, from: archetype): a
 	return to
 end
 
-local function archetype_fast_delete_last(columns: { Column }, column_count: number)
-	for i, column in columns do
-		if column ~= NULL_ARRAY then
-			column[column_count] = nil
-		end
-	end
-end
-
-local function archetype_fast_delete(columns: { Column }, column_count: number, row: number)
-	for i, column in columns do
-		if column ~= NULL_ARRAY then
-			column[row] = column[column_count]
-			column[column_count] = nil
-		end
-	end
-end
-
 local function archetype_delete(world: world, archetype: archetype, row: number)
-	local entity_index = world.entity_index
-	local columns = archetype.columns
 	local entities = archetype.entities
-	local column_count = #entities
-	local last = #entities
-	local move = entities[last]
+	local last = archetype.count
+	local data_columns = archetype.data_columns
+	local data_count = archetype.data_count
 
 	if row ~= last then
-		local record_to_move = entity_index_try_get_any(entity_index, move)
+		local move = entities[last]
+		local record_to_move = world.entity_index.sparse_array[ECS_ENTITY_T_LO(move)]
 		if record_to_move then
 			record_to_move.row = row
 		end
-
 		entities[row] = move
+		for i = 1, data_count do
+			local col = data_columns[i]
+			col[row] = col[last]
+			col[last] = nil
+		end
+	else
+		for i = 1, data_count do
+			data_columns[i][last] = nil
+		end
 	end
 
 	entities[last] = nil :: any
-
-	if row == last then
-		archetype_fast_delete_last(columns, column_count)
-	else
-		archetype_fast_delete(columns, column_count, row)
-	end
+	archetype.count = last - 1
 end
 
 
@@ -1776,7 +1791,7 @@ local function archetype_destroy(world: world, archetype: archetype)
 	if world.archetypes[archetype.id] ~= archetype then
 		return
 	end
-	if #archetype.entities > 0 then
+	if archetype.count > 0 then
 		return
 	end
 
@@ -6544,52 +6559,6 @@ local function world_new(DEBUG: boolean?)
 		return r
 	end
 
-	local function inner_archetype_move(entity: i53, to: archetype, dst_row: i24, from: archetype, src_row: i24)
-		local src_columns = from.columns
-		local dst_entities = to.entities
-		local src_entities = from.entities
-
-		local last = #src_entities
-		local id_types = from.types
-		local columns_map = to.owned_columns_map
-
-		if src_row ~= last then
-			for i, column in src_columns do
-				if column == NULL_ARRAY then
-					continue
-				end
-				local dst_column = columns_map[id_types[i]]
-
-				if dst_column then
-					dst_column[dst_row] = column[src_row]
-				end
-
-				column[src_row] = column[last]
-				column[last] = nil
-			end
-
-			local e2 = src_entities[last]
-			src_entities[src_row] = e2
-
-			local record2 = eindex_sparse_array[ECS_ENTITY_T_LO(e2)]
-			record2.row = src_row
-		else
-			for i, column in src_columns do
-				if column == NULL_ARRAY then
-					continue
-				end
-				local dst_column = columns_map[id_types[i]]
-				if dst_column then
-					dst_column[dst_row] = column[src_row]
-				end
-
-				column[last] = nil
-			end
-		end
-		src_entities[last] = nil :: any
-		dst_entities[dst_row] = entity
-	end
-
 	local function inner_entity_move(entity: i53, record: record, to: archetype)
 		local sourceRow = record.row
 		local from = record.archetype
@@ -6603,7 +6572,7 @@ local function world_new(DEBUG: boolean?)
 		end
 
 		local dst_row = archetype_append(entity, to)
-		inner_archetype_move(entity, to, dst_row, from, sourceRow)
+		archetype_move(entity_index, to, dst_row, from, sourceRow)
 		record.archetype = to
 		record.row = dst_row
 	end
@@ -7848,7 +7817,7 @@ local function world_new(DEBUG: boolean?)
 
 	local function world_cleanup(world: world)
 		for _, archetype in archetypes do
-			if #archetype.entities == 0 then
+			if archetype.count == 0 then
 				archetype_destroy(world, archetype)
 			end
 		end
